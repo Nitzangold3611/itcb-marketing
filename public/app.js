@@ -1,6 +1,6 @@
 /* ITCB marketing plan – client */
 (() => {
-  const VERSION = "1.9.4";
+  const VERSION = "1.10.0";
   const STATUSES = ["לא החל", "בעבודה", "הסתיים", "הועבר לשנה אחרי", "בוטל"];
   const ROLE_LABEL = { admin: "מנהל", editor: "עורך", viewer: "צופה" };
   const COLS = [
@@ -169,7 +169,10 @@
     const table = `<table class="simple dtable"><thead><tr><th>שנה</th>${MONEY.map(([, l]) => `<th>${l}</th>`).join("")}<th>מאזן</th><th>ניצול תקציב</th></tr></thead><tbody>${data.map((d) => `<tr><td><b>${d.y}</b></td>${MONEY.map(([k]) => `<td>${shekel(d.t[k])}</td>`).join("")}<td>${shekel(d.t.income - d.t.expense)}</td><td>${d.t.budget ? Math.round((d.t.expense / d.t.budget) * 100) + "%" : "—"}</td></tr>`).join("")}</tbody></table>`;
     return { svg: `<svg viewBox="0 0 ${W} ${H}" class="cols" role="img" aria-label="תקציב, הוצאה והכנסה לפי שנה">${g}</svg>${legend}`, table };
   }
-  const canEdit = () => S.user && (S.user.role === "admin" || S.user.role === "editor");
+  const canEditRole = () => S.user && (S.user.role === "admin" || S.user.role === "editor");
+  // editing a year also requires it to be unlocked (y defaults to the open year tab)
+  const yearLocked = (y) => !!(y && ((S.docs[y] && S.docs[y].locked) || (!S.docs[y] && (S.locked || {})[y])));
+  const canEdit = (y = S.view) => canEditRole() && !yearLocked(y);
   const isAdmin = () => S.user && S.user.role === "admin";
 
   async function api(path, opts = {}) {
@@ -245,12 +248,12 @@
       S.user = me.user;
       if (S.user.mustChange) return renderFirstPassword("");
       const ys = await api("years");
-      S.years = ys.years;
+      S.years = ys.years; S.locked = ys.locked || {};
       S.sort = store.get("itcb_sort") || "plan";
       S.moneyPrio = store.get("itcb_mprio") || "";
       const saved = store.get("itcb_view");
       const thisYear = String(new Date().getFullYear());
-      S.view = saved && (S.years.includes(saved) || ["compare", "users", "dash", "gantt"].includes(saved)) ? saved
+      S.view = saved && (S.years.includes(saved) || ["compare", "users", "dash", "gantt", "log", "settings"].includes(saved)) ? saved
         : S.years.includes(thisYear) ? thisYear : S.years[S.years.length - 1];
       if (S.view === "users" && !isAdmin()) S.view = S.years[S.years.length - 1];
       renderShell();
@@ -273,6 +276,7 @@
             <div class="menu hidden" id="userMenu">
               <button data-act="pw">שינוי סיסמה</button>
               ${isAdmin() ? `<button data-act="users">ניהול משתמשים</button>` : ""}
+              <button data-act="log">יומן שינויים</button>
               <button data-act="logout">יציאה</button>
             </div>
           </div>
@@ -291,6 +295,7 @@
       if (a === "logout") logout();
       if (a === "pw") openPassword();
       if (a === "users") go("users");
+      if (a === "log") go("log");
     };
     document.getElementById("burger").onclick = () => toggleSide(true);
     document.getElementById("sideOv").onclick = () => toggleSide(false);
@@ -307,8 +312,10 @@
   }
   function renderTabs() {
     const t = document.getElementById("tabs");
-    t.innerHTML = S.years.map((y) => `<button data-v="${y}" class="${S.view === y ? "active" : ""}">${y}</button>`).join("")
+    const lk = (y) => ((S.locked || {})[y] ? ' <span class="lock-ico" title="השנה נעולה לעריכה">🔒</span>' : "");
+    t.innerHTML = S.years.map((y) => `<button data-v="${y}" class="${S.view === y ? "active" : ""}">${y}${lk(y)}</button>`).join("")
       + `<span class="sep"></span><button data-v="dash" class="${S.view === "dash" ? "active" : ""}">דשבורד</button><button data-v="gantt" class="${S.view === "gantt" ? "active" : ""}">גאנט</button><button data-v="compare" class="${S.view === "compare" ? "active" : ""}">השוואה בין שנים</button>`
+      + `<button data-v="log" class="${S.view === "log" ? "active" : ""}">📜 יומן שינויים</button><button data-v="settings" class="${S.view === "settings" ? "active" : ""}">⚙ הגדרות</button>`
       + (isAdmin() ? `<button data-v="users" class="${S.view === "users" ? "active" : ""}">ניהול משתמשים</button>
                       <button data-v="addyear" title="הוספת שנה חדשה">+ שנה</button>` : "");
     t.onclick = (e) => {
@@ -324,9 +331,9 @@
         <div class="side-head"><img src="/logo.png" alt="ITCB"><button class="btn ghost sm" data-close aria-label="סגירת התפריט">✕</button></div>
         <div class="side-user"><span class="avatar">${esc((S.user.name || "?").trim().slice(0, 1))}</span><div><b>${esc(S.user.name)}</b><div class="muted" style="font-size:12px">${ROLE_LABEL[S.user.role]}</div></div></div>
         <div class="side-group">תוכנית לפי שנה</div>
-        ${S.years.map((y) => item(y, `תוכנית ${y}`, "📋")).join("")}
+        ${S.years.map((y) => item(y, `תוכנית ${y}${(S.locked || {})[y] ? " 🔒" : ""}`, "📋")).join("")}
         <div class="side-group">תצוגות</div>
-        ${item("dash", "דשבורד", "📊")}${item("gantt", "גאנט", "🗓️")}${item("compare", "השוואה בין שנים", "⇄")}
+        ${item("dash", "דשבורד", "📊")}${item("gantt", "גאנט", "🗓️")}${item("compare", "השוואה בין שנים", "⇄")}${item("log", "יומן שינויים", "📜")}${item("settings", "הגדרות", "⚙")}
         ${isAdmin() ? `<div class="side-group">ניהול</div>${item("users", "ניהול משתמשים", "👥")}${item("addyear", "הוספת שנה", "＋")}` : ""}
         <div class="side-group">חשבון</div>
         <button data-act="pw"><span class="si">🔑</span>שינוי סיסמה</button>
@@ -357,6 +364,8 @@
     if (S.view === "compare") return renderCompare(m);
     if (S.view === "dash") return renderDash(m);
     if (S.view === "gantt") return renderGantt(m);
+    if (S.view === "log") return renderLog(m);
+    if (S.view === "settings") return renderSettings(m);
     if (!S.docs[S.view]) {
       m.innerHTML = `<div class="loading">טוען את ${esc(S.view)}…</div>`;
       try { S.docs[S.view] = await api("year/" + S.view); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
@@ -434,6 +443,7 @@
     const activeCount = Object.values(f.cols).filter(Boolean).length + (f.section ? 1 : 0);
 
     m.innerHTML = `
+      ${doc.locked ? `<div class="lock-banner">🔒 <b>שנת ${esc(y)} נעולה לעריכה</b> – ננעלה ע״י ${esc(doc.locked.by || "")} ב-${fmtDate(doc.locked.at)}${doc.locked.note ? ` · ${esc(doc.locked.note)}` : ""}. אפשר לצפות ולייצא בלבד.${isAdmin() ? ` <button class="btn sm" id="unlockBtn">פתיחת הנעילה</button>` : " לפתיחה יש לפנות למנהל."}</div>` : ""}
       <div class="kpis">
         <div class="kpi progress"><div class="lbl">התקדמות ${esc(y)}</div>
           <div class="val">${pct}% <small>הושלמו (${c["הסתיים"]} מתוך ${c.total})</small></div>
@@ -491,6 +501,7 @@
       renderYear(m, y);
     };
     document.getElementById("exportCsv").onclick = () => exportCsv(y);
+    const ub = document.getElementById("unlockBtn"); if (ub) ub.onclick = () => openLock(y);
     if (canEdit()) {
       document.getElementById("addRow").onclick = () => openRow(y, null, {});
       document.getElementById("addSec").onclick = () => openSection(y, null);
@@ -549,6 +560,12 @@
       if (t.dataset.addrow) return openRow(y, null, { sectionId: t.dataset.addrow });
       if (t.dataset.editsec) return openSection(y, t.dataset.editsec);
       if (t.dataset.editrow) return openRow(y, t.dataset.editrow);
+      if (t.dataset.duprow) {
+        const src = doc.rows.find((x) => x.id === t.dataset.duprow);
+        if (!src) return;
+        const { id: _i, updatedAt: _u, updatedBy: _b, ...copy } = src;
+        return openRow(y, null, { ...copy, duplicateOf: src.id });
+      }
       if (t.dataset.delrow) {
         if (!confirmInline(t, "ללחוץ שוב למחיקה")) return;
         api(`year/${y}/row/${encodeURIComponent(t.dataset.delrow)}`, { method: "DELETE" })
@@ -594,28 +611,40 @@
         <td>${r.priority ? `<span class="prio p${esc(r.priority)}">${esc(r.priority)}</span>` : ""}</td>
         <td>${esc(r.income)}</td><td>${esc(r.expense)}</td>
         <td><div class="clamp" style="max-width:180px">${esc(r.notes)}</div></td>
-        ${canEdit() ? `<td class="col-actions"><div class="row-actions"><button class="icon-btn" data-editrow="${esc(r.id)}" title="עריכה / העברה לסעיף אחר" aria-label="עריכה">✎ עריכה</button><button class="icon-btn del" data-delrow="${esc(r.id)}" title="מחיקת המשימה" aria-label="מחיקה">🗑 מחיקה</button></div></td>` : ""}</tr>`;
+        ${canEdit() ? `<td class="col-actions"><div class="row-actions"><button class="icon-btn" data-editrow="${esc(r.id)}" title="עריכה / העברה לסעיף אחר" aria-label="עריכה">✎ עריכה</button><button class="icon-btn" data-duprow="${esc(r.id)}" title="שכפול המשימה" aria-label="שכפול">⧉ שכפול</button><button class="icon-btn del" data-delrow="${esc(r.id)}" title="מחיקת המשימה" aria-label="מחיקה">🗑 מחיקה</button></div></td>` : ""}</tr>`;
     }));
     return `<div class="tbl-wrap"><table class="plan"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
   }
-  function statusOptions(cur) {
-    const list = STATUSES.includes(cur) || !cur ? STATUSES : [cur, ...STATUSES];
+  // value lists (managed in ⚙ settings; values typed on a row join the list)
+  function optList(y, field) {
+    const d = S.docs[y] || { rows: [] };
+    const managed = d.options && Array.isArray(d.options[field]) ? d.options[field] : null;
+    const fromRows = field === "owner" ? owners(d.rows) : [...new Set(d.rows.map((r) => String(r[field] || "").trim()).filter(Boolean))];
+    const base = field === "status" ? STATUSES : field === "priority" ? ["1", "2", "3", "4", "5"] : [];
+    const all = [...new Set([...base, ...(managed || []), ...fromRows])];
+    return field === "priority" ? all.sort((a, b) => (Number(a) || 99) - (Number(b) || 99) || a.localeCompare(b, "he")) : all;
+  }
+  function statusOptions(cur, y = S.view) {
+    const st = S.docs[y] ? optList(y, "status") : STATUSES;
+    const list = st.includes(cur) || !cur ? st : [cur, ...st];
     return (cur ? "" : `<option value="" selected>—</option>`) + list.map((s) => `<option ${s === cur ? "selected" : ""}>${esc(s)}</option>`).join("");
   }
+  const NEW_OPT = `<option value="__new__">➕ ערך חדש…</option>`;
 
   // ---------- row drawer ----------
   function openRow(y, id, preset) {
     const doc = S.docs[y];
     const r = id ? doc.rows.find((x) => x.id === id) : { status: "לא החל", ...preset };
     if (!r) return;
-    const edit = canEdit();
+    const edit = canEdit(y);
+    const dup = !id && preset && preset.duplicateOf;
     const tasksIn = (sid) => [...new Set(doc.rows.filter((x) => x.sectionId === sid).map((x) => x.task).filter(Boolean))];
     const sec = doc.sections.find((s) => s.id === r.sectionId);
     const ov = document.createElement("div");
     ov.className = "overlay";
     const ro = (k, l) => `<div class="field"><label>${l}</label><div class="ro-val">${esc(r[k]) || `<span class="muted">—</span>`}</div></div>`;
     ov.innerHTML = `<div class="drawer" role="dialog" aria-modal="true">
-      <div class="drawer-head"><h3>${id ? (edit ? "עריכת משימה" : "פרטי משימה") : "משימה חדשה"}</h3><button class="btn ghost sm" data-close aria-label="סגירה">✕</button></div>
+      <div class="drawer-head"><h3>${id ? (edit ? "עריכת משימה" : "פרטי משימה") : dup ? "שכפול משימה" : "משימה חדשה"}</h3><button class="btn ghost sm" data-close aria-label="סגירה">✕</button></div>
       <div class="drawer-body">
       ${edit ? `
         <div class="field"><label>סעיף <span class="muted" style="font-weight:400">· כדי להעביר את המשימה לסעיף אחר, בחר אותו כאן</span></label><select class="input" name="sectionId">${doc.sections.map((s) => `<option value="${s.id}" ${s.id === r.sectionId ? "selected" : ""}>${esc(s.title)}</option>`).join("")}</select></div>
@@ -623,9 +652,9 @@
         <div class="field"><label>פירוט המשימה</label><textarea class="input" name="taskDetail" rows="3">${esc(r.taskDetail)}</textarea></div>
         <div class="field"><label>עדכונים שוטפים</label><textarea class="input" name="updates" rows="5">${esc(r.updates)}</textarea></div>
         <div class="grid2">
-          <div class="field"><label>סטטוס</label><select class="input" name="status">${statusOptions(r.status)}</select></div>
-          <div class="field"><label>קדימות</label><select class="input" name="priority">${["", "1", "2", "3", "4", "5"].map((p) => `<option value="${p}" ${String(r.priority || "") === p ? "selected" : ""}>${p || "—"}</option>`).join("")}</select></div>
-          <div class="field"><label>אחראי</label><input class="input" name="owner" list="ownerList" value="${esc(r.owner)}"><datalist id="ownerList">${owners(doc.rows).map((o) => `<option value="${esc(o)}">`).join("")}</datalist></div>
+          <div class="field"><label>סטטוס</label><select class="input" name="status" data-optsel>${statusOptions(r.status, y)}${NEW_OPT}</select><input class="input opt-new hidden" data-new-for="status" placeholder="סטטוס חדש" maxlength="120"></div>
+          <div class="field"><label>קדימות</label><select class="input" name="priority" data-optsel>${["", ...optList(y, "priority"), ...(r.priority && !optList(y, "priority").includes(String(r.priority)) ? [String(r.priority)] : [])].map((p) => `<option value="${esc(p)}" ${String(r.priority || "") === p ? "selected" : ""}>${esc(p) || "—"}</option>`).join("")}${NEW_OPT}</select><input class="input opt-new hidden" data-new-for="priority" placeholder="קדימות חדשה" maxlength="120"></div>
+          <div class="field"><label>אחראי <span class="muted" style="font-weight:400">· אפשר כמה שמות מופרדים בפסיק; שם חדש נוסף לרשימה</span></label><input class="input" name="owner" list="ownerList" value="${esc(r.owner)}"><datalist id="ownerList">${optList(y, "owner").map((o) => `<option value="${esc(o)}">`).join("")}</datalist></div>
           <div class="field"><label>תאריך מתוכנן</label><input class="input" name="date" placeholder="לדוגמה 03.${esc(y)}" value="${esc(r.date)}"></div>
           <div class="field"><label>תחילת ביצוע <span class="muted" style="font-weight:400">· לגאנט</span></label><input class="input" type="date" name="startDate" value="${esc(r.startDate)}"></div>
           <div class="field"><label>סיום ביצוע <span class="muted" style="font-weight:400">· לגאנט</span></label><input class="input" type="date" name="endDate" value="${esc(r.endDate)}"></div>
@@ -657,13 +686,20 @@
     const fillTasks = () => (ov.querySelector("#taskList").innerHTML = tasksIn(secSel.value).map((t) => `<option value="${esc(t)}">`).join(""));
     secSel.onchange = fillTasks; fillTasks();
     ov.querySelector('[name="task"]').focus();
+    ov.querySelectorAll("[data-optsel]").forEach((sel) => (sel.onchange = () => {
+      const inp = ov.querySelector(`[data-new-for="${sel.name}"]`);
+      inp.classList.toggle("hidden", sel.value !== "__new__");
+      if (sel.value === "__new__") inp.focus();
+    }));
     ov.querySelector("[data-save]").onclick = async (e) => {
       const body = {};
       ov.querySelectorAll("[name]").forEach((el) => (body[el.name] = el.value));
+      for (const k of ["status", "priority"]) if (body[k] === "__new__") body[k] = (ov.querySelector(`[data-new-for="${k}"]`).value || "").trim();
+      if (dup) body.duplicateOf = preset.duplicateOf;
       e.target.disabled = true;
       try {
         S.docs[y] = await api(`year/${y}/row${id ? "/" + encodeURIComponent(id) : ""}`, { method: id ? "PUT" : "POST", body });
-        close(); toast(id ? "המשימה נשמרה" : "המשימה נוספה"); refreshView(y);
+        close(); toast(id ? "המשימה נשמרה" : dup ? "המשימה שוכפלה" : "המשימה נוספה"); refreshView(y);
       } catch (er) { toast(er.message, true); e.target.disabled = false; }
     };
     const del = ov.querySelector("[data-del]");
@@ -1318,6 +1354,161 @@
   // ---------- show/hide password (eye) ----------
   const EYE = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
   const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.9 17.9A10.5 10.5 0 0 1 12 19C5.5 19 2 12 2 12a18 18 0 0 1 4.1-5.1M9.9 5.2A9.6 9.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.2 3.2M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20"/></svg>';
+  // ================= v1.10: lock, settings (value lists, sections), activity log =================
+  const VERSIONS = [
+    ["1.10.0", "02.12.2026", "שכפול משימה בכפתור; ⚙ הגדרות לכל שנה: סעיפים (הוספה, עריכה, מחיקה עם העברת משימות) ורשימות ערכים לסטטוס, אחראי וקדימות (הוספה, שינוי שמעדכן את המשימות, מחיקה עם העברה); ערך חדש ישירות מהמשימה; נעילת שנה ע״י מנהל; 📜 יומן שינויים; פריסה לכל רוחב המסך וסרגל לשוניות בכמה שורות"],
+    ["1.9.4", "25.11.2026", "פירוט כספי בדשבורד לפי סעיף › משימה › פירוט משימה"],
+    ["1.9.3", "25.11.2026", "סינון הסיכום הכספי לפי קדימות בדשבורד ובהשוואה בין שנים"],
+    ["1.9.2", "25.11.2026", "מצב הצגה בטלפון: כל הכפתורים בתוך המסך"],
+    ["1.9.1", "25.11.2026", "הסיכום הכספי בלשוניות השנים מתעדכן לפי הסינון"],
+    ["1.9.0", "", "תקציב מספרי; סיכום כספי בשנה, בדשבורד ובהשוואה"],
+    ["1.8.1", "", "חבילת בדיקות אוטומטיות עם דוח"],
+    ["1.8.0", "", "תפריט צד במובייל"],
+  ];
+  function setLocked(y, doc) {
+    S.docs[y] = doc;
+    S.locked = S.locked || {};
+    if (doc.locked) S.locked[y] = doc.locked; else delete S.locked[y];
+  }
+  function openLock(y) {
+    const d = S.docs[y], locked = !!(d && d.locked);
+    const m = modal(locked ? `פתיחת הנעילה של שנת ${esc(y)}` : `נעילת שנת ${esc(y)}`, locked
+      ? `<p>השנה ננעלה ע״י <b>${esc(d.locked.by || "")}</b> ב-${fmtDate(d.locked.at)}${d.locked.note ? ` (${esc(d.locked.note)})` : ""}.</p><p>אחרי הפתיחה עורכים ומנהלים יוכלו שוב לשנות משימות, סעיפים ורשימות בשנה זו.</p>`
+      : `<p>בשנה נעולה אף אחד לא יכול לשנות משימות, סעיפים או רשימות ערכים. אפשר לצפות, להציג ולייצא.</p>
+         <div class="field"><label>סיבה / הערה (אופציונלי)</label><input class="input" name="note" placeholder="למשל: התוכנית אושרה בוועד"></div>`,
+      async (f, close) => {
+        const doc = await api(`year/${y}/lock`, { method: locked ? "DELETE" : "POST", body: locked ? undefined : { note: f.note.value.trim() } });
+        setLocked(y, doc); close(); toast(locked ? `שנת ${y} נפתחה לעריכה` : `שנת ${y} ננעלה`); renderTabs(); renderView();
+      });
+    m.form.querySelector('[type="submit"]').textContent = locked ? "🔓 פתיחת הנעילה" : "🔒 נעילת השנה";
+  }
+
+  // ---------- settings (per year) ----------
+  const FIELD_HE = { status: "סטטוס", owner: "אחראי", priority: "קדימות" };
+  async function renderSettings(m, fresh = true) {
+    if (!S.setYear || !S.years.includes(S.setYear)) S.setYear = S.years.includes(String(new Date().getFullYear())) ? String(new Date().getFullYear()) : S.years[S.years.length - 1];
+    const y = S.setYear;
+    // always load the latest data when the screen opens (others may have changed it)
+    if (fresh || !S.docs[y]) { if (!S.docs[y]) m.innerHTML = `<div class="loading">טוען…</div>`; try { setLocked(y, await api("year/" + y)); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; } }
+    const doc = S.docs[y], ed = canEdit(y);
+    S.setField = S.setField || "status";
+    const field = S.setField;
+    const count = (v) => doc.rows.filter((r) => field === "owner" ? String(r.owner || "").split(/[,،\n]/).map((x) => x.trim()).includes(v) : String(r[field] || "").trim() === v).length;
+    const list = optList(y, field);
+    m.innerHTML = `
+      <div class="page-head"><div><h1>⚙ הגדרות</h1><p class="hint">סעיפים ורשימות ערכים של כל שנה, ונעילת השנה</p></div><span class="spacer"></span>
+        <label class="field" style="margin:0"><span class="muted" style="font-size:13px">שנה</span> <select class="input" id="setYear" style="width:auto">${S.years.map((x) => `<option ${x === y ? "selected" : ""}>${x}</option>`).join("")}</select></label></div>
+      <div class="panel"><h2>${doc.locked ? "🔒" : "🔓"} נעילת שנת ${esc(y)}</h2>
+        <p>${doc.locked ? `השנה <b>נעולה</b> לעריכה מאז ${fmtDate(doc.locked.at)} (ע״י ${esc(doc.locked.by || "")})${doc.locked.note ? ` – ${esc(doc.locked.note)}` : ""}.` : "השנה פתוחה לעריכה."}</p>
+        ${isAdmin() ? `<button class="btn ${doc.locked ? "" : "primary"}" id="lockBtn">${doc.locked ? "🔓 פתיחת הנעילה" : "🔒 נעילת השנה"}</button>` : `<p class="hint">רק מנהל יכול לנעול או לפתוח שנה.</p>`}
+      </div>
+      <div class="settings-grid">
+        <div class="panel"><h2>סעיפים (${doc.sections.length})</h2>
+          <p class="hint">עריכת שם ופירוט הסעיף; מחיקת סעיף שיש בו משימות מעבירה אותן לסעיף אחר.</p>
+          <table class="simple" id="secTable"><thead><tr><th>#</th><th>סעיף</th><th>משימות</th><th></th></tr></thead><tbody>
+          ${doc.sections.map((sc, i) => `<tr><td>${i + 1}</td><td><b>${esc(sc.title)}</b></td><td>${doc.rows.filter((r) => r.sectionId === sc.id).length}</td>
+            <td class="nowrap">${ed ? `<button class="icon-btn" data-sedit="${sc.id}">✎ עריכה</button> <button class="icon-btn del" data-sdel="${sc.id}">🗑 מחיקה</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">אין סעיפים</td></tr>`}
+          </tbody></table>
+          ${ed ? `<button class="btn primary sm" id="secAdd" style="margin-top:12px">+ סעיף חדש</button>` : ""}
+        </div>
+        <div class="panel"><h2>רשימות ערכים</h2>
+          <div class="seg-ctl" id="fieldSeg">${Object.entries(FIELD_HE).map(([k, l]) => `<button data-f="${k}" class="${k === field ? "on" : ""}">${l}</button>`).join("")}</div>
+          <p class="hint">שינוי ערך מעדכן את כל המשימות; מחיקה מעבירה אותן לערך אחר. ערך חדש שמוקלד במשימה מתווסף לכאן אוטומטית.${field === "status" ? " חמשת סטטוסי המערכת מוגנים כי הגרפים נשענים עליהם." : ""}</p>
+          <table class="simple" id="optTable"><thead><tr><th>${FIELD_HE[field]}</th><th>משימות</th><th></th></tr></thead><tbody>
+          ${list.map((v) => { const sys = field === "status" && STATUSES.includes(v); return `<tr><td><b>${esc(v)}</b>${sys ? ' <span class="badge b-muted">מערכת</span>' : ""}</td><td>${count(v)}</td>
+            <td class="nowrap">${ed && !sys ? `<button class="icon-btn" data-oren="${esc(v)}">✎ שינוי</button> <button class="icon-btn del" data-odel="${esc(v)}">🗑 מחיקה</button>` : ""}</td></tr>`; }).join("") || `<tr><td colspan="3" class="muted">אין ערכים</td></tr>`}
+          </tbody></table>
+          ${ed ? `<form class="cat-add" id="optAdd"><input class="input" placeholder="ערך חדש ל${FIELD_HE[field]}" required maxlength="120"><button class="btn primary">הוספה</button></form>` : ""}
+        </div>
+      </div>`;
+    const re = () => renderSettings(m, false);
+    document.getElementById("setYear").onchange = (e) => { S.setYear = e.target.value; renderSettings(m, true); };
+    const lb = document.getElementById("lockBtn"); if (lb) lb.onclick = () => openLock(y);
+    m.querySelectorAll("#fieldSeg [data-f]").forEach((b) => (b.onclick = () => { S.setField = b.dataset.f; re(); }));
+    if (!ed) return;
+    document.getElementById("secAdd").onclick = () => openSection(y, null);
+    m.querySelectorAll("[data-sedit]").forEach((b) => (b.onclick = () => openSection(y, b.dataset.sedit)));
+    m.querySelectorAll("[data-sdel]").forEach((b) => (b.onclick = () => {
+      const sc = doc.sections.find((x) => x.id === b.dataset.sdel);
+      const n = doc.rows.filter((r) => r.sectionId === sc.id).length;
+      modal("מחיקת סעיף", `<p>למחוק את הסעיף <b>${esc(sc.title)}</b>?</p>${n ? `<div class="field"><label>יש בסעיף ${n} משימות. להעביר אותן לסעיף:</label><select class="input" name="moveTo"><option value="">— בחירה —</option>${doc.sections.filter((x) => x !== sc).map((x) => `<option value="${x.id}">${esc(x.title)}</option>`).join("")}</select></div>` : `<p class="muted">אין משימות בסעיף.</p>`}`,
+        async (f, close) => {
+          const mv = f.moveTo ? f.moveTo.value : "";
+          if (n && !mv) throw new Error("יש לבחור סעיף להעברת המשימות");
+          setLocked(y, await api(`year/${y}/section/${sc.id}${mv ? `?moveTo=${encodeURIComponent(mv)}` : ""}`, { method: "DELETE" }));
+          close(); toast("הסעיף נמחק"); re();
+        });
+    }));
+    const runOpt = async (body, msg) => { setLocked(y, await api(`year/${y}/options`, { method: "PUT", body: { field, ...body } })); toast(msg); re(); };
+    document.getElementById("optAdd").onsubmit = async (e) => {
+      e.preventDefault();
+      try { await runOpt({ op: "add", name: e.target.querySelector("input").value.trim() }, "הערך נוסף"); } catch (er) { toast(er.message, true); }
+    };
+    m.querySelectorAll("[data-oren]").forEach((b) => (b.onclick = () => {
+      const name = b.dataset.oren;
+      modal("שינוי ערך", `<div class="field"><label>ערך חדש במקום "${esc(name)}"</label><input class="input" name="to" required value="${esc(name)}"></div><p class="muted">${count(name)} משימות יעודכנו. אם הערך החדש כבר קיים – הערכים יאוחדו.</p>`,
+        async (f, close) => { const to = f.to.value.trim(); if (to === name) return close(); await runOpt({ op: "rename", name, to }, "הערך עודכן"); close(); });
+    }));
+    m.querySelectorAll("[data-odel]").forEach((b) => (b.onclick = () => {
+      const name = b.dataset.odel, n = count(name);
+      modal("מחיקת ערך", `<p>למחוק את הערך <b>${esc(name)}</b>?</p>${n ? `<div class="field"><label>יש ${n} משימות עם הערך. להעביר אותן ל:</label><select class="input" name="to"><option value="">— בחירה —</option><option value="__clear__">(להשאיר ריק)</option>${list.filter((x) => x !== name).map((x) => `<option>${esc(x)}</option>`).join("")}</select></div>` : `<p class="muted">אין משימות עם הערך הזה.</p>`}`,
+        async (f, close) => {
+          const sel = f.to ? f.to.value : "";
+          if (n && !sel) throw new Error("יש לבחור לאן להעביר את המשימות");
+          await runOpt({ op: "delete", name, to: sel === "__clear__" ? "" : sel, clear: sel === "__clear__" }, "הערך נמחק"); close();
+        });
+    }));
+  }
+
+  // ---------- activity log ----------
+  const LOG_LABELS = Object.assign(Object.fromEntries(COLS), { sectionId: "סעיף", startDate: "תחילת ביצוע", endDate: "סיום ביצוע", title: "שם הסעיף", detail: "פירוט הסעיף", name: "שם", phone: "טלפון", role: "הרשאה" });
+  const LOG_GROUPS = { tasks: ["row.add", "row.update", "row.delete", "row.duplicate"], sections: ["section.add", "section.update", "section.delete", "option.add", "option.rename", "option.delete", "year.create", "year.lock", "year.unlock"], users: ["user.add", "user.update", "user.delete", "password"], login: ["login"] };
+  const logBadge = (a) => a.endsWith(".add") || a === "year.create" || a === "row.duplicate" ? ["b-add", a === "row.duplicate" ? "שכפול" : "הוספה"] : a.endsWith(".delete") ? ["b-del", "מחיקה"] : a === "year.lock" ? ["b-lock", "נעילה"] : a === "year.unlock" ? ["b-lock", "פתיחה"] : a === "login" ? ["b-muted", "כניסה"] : ["b-upd", "עדכון"];
+  const logVal = (f, v) => {
+    if (v === null || v === undefined || v === "") return "—";
+    if (f === "role") return ROLE_LABEL[v] || esc(v);
+    const t = String(v).replace(/\s+/g, " ");
+    return esc(t.length > 90 ? t.slice(0, 90) + "…" : t);
+  };
+  S.logF = { month: "", group: "", who: "", year: "", q: "" };
+  async function renderLog(m) {
+    m.innerHTML = `<div class="loading">טוען…</div>`;
+    let data;
+    try { data = await api("log" + (S.logF.month ? `?month=${S.logF.month}` : "")); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
+    const F = S.logF; F.month = data.month || "";
+    const all = data.entries || [];
+    const whos = [...new Set(all.map((e) => e.who))].sort((a, b) => a.localeCompare(b, "he")), years = [...new Set(all.map((e) => e.year).filter(Boolean))].sort();
+    const q = F.q.trim().toLowerCase();
+    const rows = all.filter((e) => (!F.group || (LOG_GROUPS[F.group] || []).includes(e.action)) && (!F.who || e.who === F.who) && (!F.year || e.year === F.year)
+      && (!q || `${e.text} ${e.who} ${(e.changes || []).map((c) => `${c.from} ${c.to}`).join(" ")}`.toLowerCase().includes(q)));
+    const MN = ["", "ינואר", "פברואר", "מרץ", "אפריל", "מאי", "יוני", "יולי", "אוגוסט", "ספטמבר", "אוקטובר", "נובמבר", "דצמבר"];
+    m.innerHTML = `
+      <div class="page-head"><div><h1>📜 יומן שינויים</h1><p class="hint">כל פעולה שבוצעה באתר: מי, מתי ומה השתנה (ערך קודם ← ערך חדש)</p></div></div>
+      <div class="toolbar">
+        <select class="input" id="lgM" style="width:auto" aria-label="חודש">${(data.months || []).map((k) => `<option value="${k}" ${k === F.month ? "selected" : ""}>${MN[+k.slice(5)]} ${k.slice(0, 4)}</option>`).join("") || "<option>אין רשומות</option>"}</select>
+        <select class="input" id="lgG" style="width:auto" aria-label="סוג"><option value="">כל הפעולות</option>${[["tasks", "משימות"], ["sections", "סעיפים, רשימות ושנים"], ["users", "משתמשים"], ["login", "כניסות"]].map(([k, l]) => `<option value="${k}" ${F.group === k ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <select class="input" id="lgW" style="width:auto" aria-label="משתמש"><option value="">כל המשתמשים</option>${whos.map((w) => `<option ${w === F.who ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>
+        <select class="input" id="lgY" style="width:auto" aria-label="שנה"><option value="">כל השנים</option>${years.map((y) => `<option ${y === F.year ? "selected" : ""}>${y}</option>`).join("")}</select>
+        <input class="input search" id="lgQ" type="search" placeholder="חיפוש בפירוט…" value="${esc(F.q)}">
+        <span class="muted" id="lgCount">${rows.length} מתוך ${all.length} רשומות</span>
+      </div>
+      <div class="tbl-wrap"><table class="plan log-table"><thead><tr><th>מתי</th><th>משתמש</th><th>שנה</th><th>פעולה</th><th>פירוט</th></tr></thead><tbody>
+      ${rows.length ? rows.map((e) => { const [bc, bl] = logBadge(e.action); return `<tr><td class="nowrap">${fmtDate(e.t)}</td><td class="nowrap">${esc(e.who)}</td><td>${esc(e.year || "")}</td><td><span class="badge ${bc}">${bl}</span></td>
+        <td><div>${esc(e.text || "")}</div>${(e.changes || []).length ? `<ul class="chg">${e.changes.map((c) => `<li><span class="muted">${esc(LOG_LABELS[c.f] || c.f)}:</span> <s>${logVal(c.f, c.from)}</s> ← <b>${logVal(c.f, c.to)}</b></li>`).join("")}</ul>` : ""}</td></tr>`; }).join("")
+        : `<tr><td colspan="5"><div class="empty">${all.length ? "אין רשומות שתואמות לסינון" : "עדיין אין רשומות. היומן מתעד מגרסה 1.10.0."}</div></td></tr>`}
+      </tbody></table></div>
+      <div class="panel" style="margin-top:16px"><h2 style="font-size:16px">גרסאות האתר</h2>
+        <table class="simple"><thead><tr><th>גרסה</th><th>תאריך</th><th>מה חדש</th></tr></thead><tbody>
+        ${VERSIONS.map(([v, dt, t]) => `<tr><td class="nowrap"><b>${v}</b>${v === VERSION ? ' <span class="badge b-add">נוכחית</span>' : ""}</td><td class="nowrap">${dt}</td><td>${esc(t)}</td></tr>`).join("")}</tbody></table></div>`;
+    const re = () => renderLog(m);
+    document.getElementById("lgM").onchange = (e) => { F.month = e.target.value; re(); };
+    document.getElementById("lgG").onchange = (e) => { F.group = e.target.value; re(); };
+    document.getElementById("lgW").onchange = (e) => { F.who = e.target.value; re(); };
+    document.getElementById("lgY").onchange = (e) => { F.year = e.target.value; re(); };
+    const qi = document.getElementById("lgQ");
+    qi.onchange = () => { F.q = qi.value; re(); };
+  }
+
   function addEyes(root = document) {
     root.querySelectorAll('input[type="password"]:not([data-eye])').forEach((inp) => {
       inp.dataset.eye = "1";

@@ -9,10 +9,36 @@ type Role = "admin" | "editor" | "viewer";
 interface User { username: string; name: string; phone?: string; mustChange?: boolean; role: Role; salt: string; hash: string; createdAt: string; lastLogin?: string }
 interface Section { id: string; title: string; detail: string }
 interface Row { id: string; sectionId: string; [k: string]: string }
-interface YearDoc { sections: Section[]; rows: Row[]; updatedAt?: string; updatedBy?: string; budgetNumeric?: boolean }
+interface YearDoc { sections: Section[]; rows: Row[]; updatedAt?: string; updatedBy?: string; budgetNumeric?: boolean; locked?: { by: string; at: string; note?: string } | null; options?: Record<string, string[]> }
 
 const ROW_FIELDS = ["task", "taskDetail", "updates", "status", "budget", "owner", "date", "priority", "income", "expense", "notes", "sectionId", "startDate", "endDate"];
 const SESSION_HOURS = 24 * 14;
+const SYSTEM_STATUSES = ["לא החל", "בעבודה", "הסתיים", "הועבר לשנה אחרי", "בוטל"];
+const OPTION_FIELDS = ["status", "owner", "priority"];
+const DEFAULT_PRIORITIES = ["1", "2", "3", "4", "5"];
+
+// ---------- activity log (יומן שינויים) ----------
+type LogEntry = { t: string; who: string; email?: string; action: string; year?: string; text?: string; changes?: { f: string; from: any; to: any }[] };
+const LOG_SKIP = new Set(["id", "updatedAt", "updatedBy"]);
+function diffObj(a: any, b: any) {
+  const out: { f: string; from: any; to: any }[] = [];
+  for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+    if (LOG_SKIP.has(k)) continue;
+    const x = a?.[k] ?? "", y = b?.[k] ?? "";
+    if (String(x) !== String(y)) out.push({ f: k, from: x, to: y });
+  }
+  return out;
+}
+async function writeLog(entries: LogEntry[]) {
+  if (!entries.length) return;
+  const month = new Date().toISOString().slice(0, 7);
+  const key = `log-${month}`;
+  const list = (((await store().get(key, { type: "json" })) as LogEntry[]) || []).concat(entries).slice(-5000);
+  await store().setJSON(key, list);
+  const months = ((await store().get("log-months", { type: "json" })) as string[]) || [];
+  if (!months.includes(month)) await store().setJSON("log-months", [...months, month].sort());
+}
+const rowLabel = (r: any) => [r?.task, r?.taskDetail].filter((x) => x && String(x).trim()).join(" · ").replace(/\s+/g, " ").slice(0, 140) || "משימה";
 
 const json = (data: unknown, status = 200) => Response.json(data, { status, headers: { "cache-control": "no-store" } });
 const err = (message: string, status = 400) => json({ error: message }, status);
@@ -121,6 +147,24 @@ const canEdit = (u: User) => u.role === "admin" || u.role === "editor";
 const clean = (s: unknown, max = 20000) => (typeof s === "string" ? s.slice(0, max) : "");
 
 export default async (req: Request, context: Context) => {
+  const L: LogEntry[] = [];
+  const res = await handle(req, context, L);
+  if (res.status < 300 && L.length) { try { await writeLog(L); } catch (e) { console.error("log failed", e); } }
+  return res;
+};
+
+// value typed on a row is added to that field's managed list (when the list is managed)
+function syncOptions(doc: YearDoc, row: Row) {
+  if (!doc.options) return;
+  for (const f of OPTION_FIELDS) {
+    const list = doc.options[f];
+    if (!Array.isArray(list)) continue;
+    const vals = f === "owner" ? String(row[f] || "").split(/[,،\n]/).map((x) => x.trim()).filter(Boolean) : [String(row[f] || "").trim()].filter(Boolean);
+    for (const v of vals) if (!list.includes(v)) list.push(v);
+  }
+}
+
+async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Response> {
   try {
     const url = new URL(req.url);
     const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
@@ -135,6 +179,7 @@ export default async (req: Request, context: Context) => {
       if (!u || !checkPw(clean(body.password, 200), u)) return err("מייל או סיסמה שגויים", 401);
       u.lastLogin = new Date().toISOString();
       await saveUsers(users);
+      L.push({ t: u.lastLogin, who: u.name || u.username, email: u.username, action: "login", text: "כניסה למערכת" });
       const token = sign({ u: u.username, exp: Date.now() + SESSION_HOURS * 3600e3, v: 1 });
       return json({ token, user: publicUser(u) });
     }
@@ -143,6 +188,8 @@ export default async (req: Request, context: Context) => {
     if (!me) return err("נדרשת התחברות", 401);
 
     if (parts[0] === "me") return json({ user: publicUser(me) });
+    const who = me.name || me.username;
+    const log = (e: Omit<LogEntry, "t" | "who" | "email">) => L.push({ t: new Date().toISOString(), who, email: me.username, ...e });
     if (me.mustChange && parts[0] !== "password") return json({ error: "יש לבחור סיסמה חדשה לפני הכניסה", code: "MUST_CHANGE" }, 403);
 
     if (parts[0] === "password" && method === "POST") {
@@ -155,6 +202,7 @@ export default async (req: Request, context: Context) => {
       Object.assign(u, hashPw(np));
       u.mustChange = false;
       await saveUsers(users);
+      log({ action: "password", text: "שינוי סיסמה אישית" });
       return json({ ok: true });
     }
 
@@ -173,11 +221,13 @@ export default async (req: Request, context: Context) => {
         const role = (["admin", "editor", "viewer"].includes(body.role) ? body.role : "viewer") as Role;
         users.push({ username, name: clean(body.name, 100) || username, phone: clean(body.phone, 30).replace(/[^\d+]/g, ""), role, mustChange: true, ...hashPw(pw), createdAt: new Date().toISOString() });
         await saveUsers(users);
+        log({ action: "user.add", text: `הוספת משתמש ${username} (${role})` });
         return json({ users: users.map(publicUser) });
       }
       const u = users.find((x) => x.username === target);
       if (!u) return err("משתמש לא נמצא", 404);
       if (method === "PUT") {
+        const before = { name: u.name, phone: u.phone || "", role: u.role };
         if (body.name !== undefined) u.name = clean(body.name, 100) || u.username;
         if (body.phone !== undefined) u.phone = clean(body.phone, 30).replace(/[^\d+]/g, "");
         if (body.role && ["admin", "editor", "viewer"].includes(body.role)) {
@@ -190,6 +240,7 @@ export default async (req: Request, context: Context) => {
           u.mustChange = u.username !== me.username;
         }
         await saveUsers(users);
+        log({ action: "user.update", text: `עדכון משתמש ${u.username}${body.password ? " – איפוס סיסמה" : ""}`, changes: diffObj(before, { name: u.name, phone: u.phone || "", role: u.role }) });
         return json({ users: users.map(publicUser) });
       }
       if (method === "DELETE") {
@@ -197,13 +248,28 @@ export default async (req: Request, context: Context) => {
         if (u.role === "admin" && users.filter((x) => x.role === "admin").length === 1) return err("חייב להישאר לפחות מנהל אחד");
         const rest = users.filter((x) => x !== u);
         await saveUsers(rest);
+        log({ action: "user.delete", text: `מחיקת משתמש ${u.username}` });
         return json({ users: rest.map(publicUser) });
       }
     }
 
+    // ---- activity log ----
+    if (parts[0] === "log" && method === "GET") {
+      const months = (((await store().get("log-months", { type: "json" })) as string[]) || []).slice().sort().reverse();
+      const q = url.searchParams.get("month") || "";
+      const month = /^\d{4}-\d{2}$/.test(q) ? q : months[0];
+      const entries = month ? (((await store().get(`log-${month}`, { type: "json" })) as LogEntry[]) || []) : [];
+      return json({ months, month: month || null, entries: entries.slice().reverse() });
+    }
+
     // ---- years ----
     if (parts[0] === "years") {
-      if (method === "GET") return json({ years: await getYears() });
+      if (method === "GET") {
+        const years = await getYears();
+        const locked: Record<string, any> = {};
+        for (const yy of years) { const d = await getYear(yy); if (d?.locked) locked[yy] = d.locked; }
+        return json({ years, locked });
+      }
       if (method === "POST") {
         if (me.role !== "admin") return err("אין הרשאה", 403);
         const y = clean(body.year, 4);
@@ -227,6 +293,7 @@ export default async (req: Request, context: Context) => {
         await saveYear(y, doc, me.username);
         const next = [...years, y].sort();
         await store().setJSON("years", next);
+        log({ action: "year.create", year: y, text: body.copyFrom ? `הוספת שנת ${y} מהעתקת ${body.copyFrom}` : `הוספת שנת ${y} ריקה` });
         return json({ years: next });
       }
     }
@@ -238,10 +305,69 @@ export default async (req: Request, context: Context) => {
       if (method === "GET" && parts.length === 2) return json(doc);
       if (!canEdit(me)) return err("אין לך הרשאת עריכה", 403);
 
+      if (parts[2] === "lock") {
+        if (me.role !== "admin") return err("רק מנהל יכול לנעול או לפתוח שנה", 403);
+        const lock = method === "POST";
+        doc.locked = lock ? { by: who, at: new Date().toISOString(), note: clean(body.note, 300) } : null;
+        await saveYear(y, doc, me.username);
+        log({ action: lock ? "year.lock" : "year.unlock", year: y, text: lock ? `נעילת שנת ${y}${body.note ? " – " + clean(body.note, 100) : ""}` : `פתיחת הנעילה של שנת ${y}` });
+        return json(doc);
+      }
+      if (doc.locked) return err(`שנת ${y} נעולה לעריכה (ננעלה ע״י ${doc.locked.by}). מנהל יכול לפתוח אותה בהגדרות.`, 423);
+
+      // value lists: status / owner / priority — add, rename (updates rows), delete (moves rows)
+      if (parts[2] === "options" && method === "PUT") {
+        const field = String(body.field || "");
+        if (!OPTION_FIELDS.includes(field)) return err("שדה לא תקין");
+        const name = clean(body.name, 120).trim(), to = clean(body.to, 120).trim();
+        if (!name) return err("חסר ערך");
+        if (field === "status" && SYSTEM_STATUSES.includes(name) && body.op !== "add") return err(`"${name}" הוא סטטוס מערכת שהגרפים והסיכומים נשענים עליו ולא ניתן לשנות או למחוק אותו`);
+        doc.options = doc.options || {};
+        const fromRows = (f: string) => [...new Set(doc.rows.flatMap((r) => f === "owner" ? String(r[f] || "").split(/[,،\n]/).map((x) => x.trim()) : [String(r[f] || "").trim()]).filter(Boolean))];
+        const list = Array.isArray(doc.options[field]) ? doc.options[field] : field === "status" ? [...SYSTEM_STATUSES, ...fromRows("status").filter((x) => !SYSTEM_STATUSES.includes(x))]
+          : field === "priority" ? [...new Set([...DEFAULT_PRIORITIES, ...fromRows("priority")])] : fromRows(field).sort((a, b) => a.localeCompare(b, "he"));
+        let moved = 0;
+        const stamp = { updatedAt: new Date().toISOString(), updatedBy: who };
+        const replaceIn = (r: Row, val: string) => {
+          if (field === "owner") {
+            const parts2 = String(r.owner || "").split(/[,،\n]/).map((x) => x.trim()).filter(Boolean);
+            if (!parts2.includes(name)) return false;
+            const next = [...new Set(parts2.flatMap((x) => (x === name ? (val ? [val] : []) : [x])))];
+            r.owner = next.join(", ");
+            return true;
+          }
+          if (String(r[field] || "").trim() !== name) return false;
+          r[field] = val;
+          return true;
+        };
+        if (body.op === "add") {
+          if (list.includes(name)) return err("הערך כבר קיים");
+          list.push(name);
+        } else if (body.op === "rename") {
+          if (!to) return err("חסר ערך חדש");
+          for (const r of doc.rows) if (replaceIn(r, to)) { Object.assign(r, stamp); moved++; }
+          const i = list.indexOf(name); if (i >= 0) list.splice(i, 1);
+          if (!list.includes(to)) list.push(to);
+        } else if (body.op === "delete") {
+          const used = doc.rows.filter((r) => field === "owner" ? String(r.owner || "").split(/[,،\n]/).map((x) => x.trim()).includes(name) : String(r[field] || "").trim() === name);
+          if (used.length && !to && !body.clear) return err(`יש ${used.length} משימות עם הערך – יש לבחור לאן להעביר אותן`);
+          for (const r of used) { replaceIn(r, to); Object.assign(r, stamp); moved++; }
+          const i = list.indexOf(name); if (i >= 0) list.splice(i, 1);
+          if (to && !list.includes(to)) list.push(to);
+        } else return err("פעולה לא תקינה");
+        doc.options[field] = list;
+        await saveYear(y, doc, me.username);
+        const FL: any = { status: "סטטוס", owner: "אחראי", priority: "קדימות" };
+        log({ action: "option." + body.op, year: y, text: body.op === "add" ? `הוספת ערך "${name}" ל${FL[field]}` : body.op === "rename" ? `שינוי ערך ב${FL[field]}: "${name}" ← "${to}" (${moved} משימות)` : `מחיקת ערך "${name}" מ${FL[field]}${moved ? ` – ${moved} משימות ${to ? `הועברו ל-"${to}"` : "נוקו"}` : ""}` });
+        return json(doc);
+      }
+
       if (parts[2] === "row") {
         if (method === "DELETE" && parts[3]) {
+          const gone = doc.rows.find((r) => r.id === parts[3]);
           doc.rows = doc.rows.filter((r) => r.id !== parts[3]);
           await saveYear(y, doc, me.username);
+          if (gone) log({ action: "row.delete", year: y, text: `מחיקת משימה: ${rowLabel(gone)}`, changes: diffObj(gone, {}) });
           return json(doc);
         }
         if (method === "PUT" || method === "POST") {
@@ -251,6 +377,7 @@ export default async (req: Request, context: Context) => {
           if (!row) row = { id, sectionId: "" } as Row;
           const prevSection = row.sectionId;
           const prevTask = row.task;
+          const before = { ...row };
           if (body.budget !== undefined && String(body.budget).trim() !== "") {
             const n = normalizeMoney(clean(body.budget, 100));
             if (n === null) return err("התקציב חייב להיות מספר (סכום בש״ח)");
@@ -262,6 +389,11 @@ export default async (req: Request, context: Context) => {
           if (row.startDate && row.endDate && row.endDate < row.startDate) return err("תאריך הסיום לפני תאריך ההתחלה");
           row.updatedAt = new Date().toISOString();
           row.updatedBy = me.name || me.username;
+          syncOptions(doc, row);
+          const secName = (sid: string) => doc.sections.find((s) => s.id === sid)?.title || "";
+          const ch = diffObj({ ...before, sectionId: isNew ? "" : secName(before.sectionId) }, { ...row, sectionId: secName(row.sectionId) });
+          if (isNew) log({ action: body.duplicateOf ? "row.duplicate" : "row.add", year: y, text: `${body.duplicateOf ? "שכפול" : "הוספת"} משימה: ${rowLabel(row)}` });
+          else if (ch.length) log({ action: "row.update", year: y, text: `עריכת משימה: ${rowLabel(row)}`, changes: ch });
           const moved = !isNew && (prevSection !== row.sectionId || prevTask !== row.task);
           if (moved) doc.rows = doc.rows.filter((r) => r !== row);
           if (isNew || moved) {
@@ -285,20 +417,35 @@ export default async (req: Request, context: Context) => {
           if (!title) return err("יש להזין שם סעיף");
           doc.sections.push({ id: randomUUID(), title, detail: clean(body.detail) });
           await saveYear(y, doc, me.username);
+          log({ action: "section.add", year: y, text: `הוספת סעיף "${title}"` });
           return json(doc);
         }
         const sec = doc.sections.find((s) => s.id === parts[3]);
         if (!sec) return err("סעיף לא נמצא", 404);
         if (method === "PUT") {
+          const before = { title: sec.title, detail: sec.detail };
           if (body.title !== undefined) sec.title = clean(body.title, 500).trim() || sec.title;
           if (body.detail !== undefined) sec.detail = clean(body.detail);
           await saveYear(y, doc, me.username);
+          const ch = diffObj(before, { title: sec.title, detail: sec.detail });
+          if (ch.length) log({ action: "section.update", year: y, text: `עריכת סעיף "${sec.title}"`, changes: ch });
           return json(doc);
         }
         if (method === "DELETE") {
-          if (doc.rows.some((r) => r.sectionId === sec.id)) return err("אי אפשר למחוק סעיף שיש בו משימות");
+          const moveTo = url.searchParams.get("moveTo") || "";
+          const used = doc.rows.filter((r) => r.sectionId === sec.id);
+          if (used.length) {
+            const target = doc.sections.find((s) => s.id === moveTo && s !== sec);
+            if (!target) return err("אי אפשר למחוק סעיף שיש בו משימות – יש לבחור סעיף להעברת המשימות");
+            // keep plan order: moved rows go after the target section's rows
+            doc.rows = doc.rows.filter((r) => r.sectionId !== sec.id);
+            let idx = -1; doc.rows.forEach((r, i) => { if (r.sectionId === target.id) idx = i; });
+            for (const r of used) { r.sectionId = target.id; r.updatedAt = new Date().toISOString(); r.updatedBy = who; }
+            doc.rows.splice(idx + 1, 0, ...used);
+          }
           doc.sections = doc.sections.filter((s) => s !== sec);
           await saveYear(y, doc, me.username);
+          log({ action: "section.delete", year: y, text: `מחיקת סעיף "${sec.title}"${used.length ? ` – ${used.length} משימות הועברו ל"${doc.sections.find((s) => s.id === moveTo)?.title}"` : ""}` });
           return json(doc);
         }
       }
@@ -308,6 +455,6 @@ export default async (req: Request, context: Context) => {
     console.error(e);
     return err("שגיאת שרת: " + (e instanceof Error ? e.message : String(e)), 500);
   }
-};
+}
 
 export const config: Config = { path: "/api/*" };

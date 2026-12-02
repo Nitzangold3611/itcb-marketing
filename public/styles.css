@@ -370,3 +370,26 @@ table.mtree tfoot td{font-weight:800;border-top:2px solid var(--line);background
 .dot-st{display:inline-block;width:8px;height:8px;border-radius:50%;margin-inline-end:8px}
 .cnt{font-weight:500;font-size:12px}
 @media (max-width:760px){table.mtree td.num,table.mtree th.num{width:auto}table.mtree tr.lv2 td:first-child{padding-inline-start:20px}table.mtree tr.lv3 td:first-child{padding-inline-start:34px}}
+
+/* v1.10: full width, wrapping tabs, lock, settings, activity log */
+.top-inner,nav.tabs,main{max-width:none}
+nav.tabs{flex-wrap:wrap;overflow:visible;row-gap:2px}
+.lock-ico{font-size:12px}
+.lock-banner{background:#FFF4E5;border:1px solid #F5C58A;color:#8A4B00;border-radius:10px;padding:9px 14px;margin-bottom:14px;font-size:14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.page-head{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.page-head h1{margin:0;font-size:22px}
+.page-head p{margin:2px 0 0}
+.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start;margin-top:16px}
+.seg-ctl{display:inline-flex;flex-wrap:wrap;background:#fff;border:1px solid var(--line);border-radius:10px;padding:3px;gap:2px;margin-bottom:8px}
+.seg-ctl button{border:0;background:none;padding:5px 12px;border-radius:7px;font-weight:700;font-size:13px;color:var(--ink-2)}
+.seg-ctl button.on{background:var(--navy);color:#fff}
+.cat-add{display:flex;gap:8px;margin-top:12px}
+.cat-add .input{flex:1}
+.opt-new{margin-top:6px}
+.opt-new.hidden{display:none}
+.badge{display:inline-flex;align-items:center;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:700;white-space:nowrap}
+.b-add{background:#E3F4EC;color:#137A4B}.b-upd{background:#E8EAFB;color:#3940A8}.b-del{background:#FDECEC;color:#C0362C}.b-lock{background:#FFF4E5;color:#8A4B00}.b-muted{background:#EEF0F6;color:var(--ink-3)}
+.log-table td{vertical-align:top}
+.log-table ul.chg{margin:4px 0 0;padding-inline-start:18px;font-size:13px;color:var(--ink-2)}
+.log-table ul.chg s{color:var(--ink-3)}
+@media (max-width:1000px){.settings-grid{grid-template-columns:1fr}}

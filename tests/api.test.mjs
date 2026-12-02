@@ -304,3 +304,92 @@ describe("תקציב מספרי", () => {
     assert.ok(d.rows.every((r) => r.budget === "" || /^\d+(\.\d+)?$/.test(r.budget)));
   });
 });
+
+describe("v1.10: שכפול, רשימות ערכים, נעילת שנה, יומן שינויים", () => {
+  test("שכפול: משימה חדשה עם אותם ערכים ומזהה חדש, ונרשמת ביומן כשכפול", async () => {
+    const t = await adminToken();
+    const d = (await call("GET", "year/2027", null, t)).data;
+    const src = d.rows[2];
+    const { id, updatedAt, updatedBy, ...copy } = src;
+    const r = await call("POST", "year/2027/row", { ...copy, duplicateOf: src.id }, t);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.rows.length, d.rows.length + 1);
+    const dup = r.data.rows.find((x) => x.id !== src.id && x.taskDetail === src.taskDetail && x.sectionId === src.sectionId);
+    assert.ok(dup, "duplicate exists");
+    assert.ok(!("duplicateOf" in dup), "duplicateOf is not stored on the row");
+    const log = (await call("GET", "log", null, t)).data;
+    assert.ok(log.entries.some((e) => e.action === "row.duplicate" && e.year === "2027"));
+  });
+  test("רשימת אחראים: שינוי שם מעדכן גם שדות עם כמה שמות, ומחיקה מעבירה לשם אחר", async () => {
+    const t = await adminToken();
+    const d = (await call("GET", "year/2027", null, t)).data;
+    const id = d.rows[0].id;
+    await call("PUT", `year/2027/row/${id}`, { owner: "דנה, יוסי" }, t);
+    let r = await call("PUT", "year/2027/options", { field: "owner", op: "rename", name: "יוסי", to: "יוסף" }, t);
+    assert.equal(r.status, 200);
+    assert.equal(r.data.rows.find((x) => x.id === id).owner, "דנה, יוסף");
+    assert.ok(r.data.options.owner.includes("יוסף") && !r.data.options.owner.includes("יוסי"));
+    assert.equal((await call("PUT", "year/2027/options", { field: "owner", op: "delete", name: "דנה" }, t)).status, 400, "rows in use need a target");
+    r = await call("PUT", "year/2027/options", { field: "owner", op: "delete", name: "דנה", to: "יוסף" }, t);
+    assert.equal(r.data.rows.find((x) => x.id === id).owner, "יוסף", "merged without duplicate names");
+  });
+  test("סטטוסי מערכת מוגנים; אפשר להוסיף סטטוס חדש, וערך חדש מהמשימה נוסף לרשימה", async () => {
+    const t = await adminToken();
+    assert.equal((await call("PUT", "year/2027/options", { field: "status", op: "rename", name: "הסתיים", to: "גמור" }, t)).status, 400);
+    assert.equal((await call("PUT", "year/2027/options", { field: "status", op: "delete", name: "בוטל", to: "לא החל" }, t)).status, 400);
+    let r = await call("PUT", "year/2027/options", { field: "status", op: "add", name: "ממתין לאישור" }, t);
+    assert.ok(r.data.options.status.includes("ממתין לאישור"));
+    assert.equal((await call("PUT", "year/2027/options", { field: "status", op: "add", name: "ממתין לאישור" }, t)).status, 400, "duplicate");
+    const id = r.data.rows[0].id;
+    r = await call("PUT", `year/2027/row/${id}`, { status: "בהמתנה לספק" }, t);
+    assert.ok(r.data.options.status.includes("בהמתנה לספק"), "typed value joined the managed list");
+    assert.equal((await call("PUT", "year/2027/options", { field: "nope", op: "add", name: "x" }, t)).status, 400);
+  });
+  test("מחיקת סעיף עם משימות: מחייבת יעד ומעבירה את כל המשימות אליו", async () => {
+    const t = await adminToken();
+    const d = (await call("GET", "year/2027", null, t)).data;
+    const [a, b] = d.sections;
+    const n = d.rows.filter((r) => r.sectionId === a.id).length;
+    assert.ok(n > 0);
+    assert.equal((await call("DELETE", `year/2027/section/${a.id}`, null, t)).status, 400);
+    const r = await call("DELETE", `year/2027/section/${a.id}?moveTo=${b.id}`, null, t);
+    assert.equal(r.status, 200);
+    assert.ok(!r.data.sections.some((s) => s.id === a.id));
+    assert.equal(r.data.rows.length, d.rows.length, "no task lost");
+    assert.equal(r.data.rows.filter((x) => x.sectionId === b.id).length, n + d.rows.filter((x) => x.sectionId === b.id).length);
+  });
+  test("נעילת שנה: רק מנהל; כל עריכה נחסמת (423) גם למנהל; צפייה עובדת; פתיחה מחזירה עריכה", async () => {
+    const admin = await adminToken();
+    const editor = await makeUser(admin, "ed@test.local", "editor");
+    assert.equal((await call("POST", "year/2027/lock", { note: "אושר" }, editor)).status, 403);
+    const l = await call("POST", "year/2027/lock", { note: "אושר" }, admin);
+    assert.equal(l.status, 200); assert.equal(l.data.locked.note, "אושר");
+    const id = l.data.rows[0].id;
+    for (const [m, p, b] of [["PUT", `year/2027/row/${id}`, { notes: "x" }], ["POST", "year/2027/row", { sectionId: l.data.sections[0].id, task: "x" }], ["DELETE", `year/2027/row/${id}`, null],
+      ["POST", "year/2027/section", { title: "x" }], ["PUT", "year/2027/options", { field: "owner", op: "add", name: "x" }]]) {
+      assert.equal((await call(m, p, b, editor)).status, 423, `${m} ${p} editor`);
+      assert.equal((await call(m, p, b, admin)).status, 423, `${m} ${p} admin`);
+    }
+    assert.equal((await call("GET", "year/2027", null, editor)).status, 200);
+    assert.deepEqual(Object.keys((await call("GET", "years", null, editor)).data.locked), ["2027"]);
+    assert.equal((await call("PUT", "year/2026/row/" + (await call("GET", "year/2026", null, admin)).data.rows[0].id, { notes: "y" }, editor)).status, 200, "other years stay editable");
+    assert.equal((await call("DELETE", "year/2027/lock", null, admin)).status, 200);
+    assert.equal((await call("PUT", `year/2027/row/${id}`, { notes: "x" }, editor)).status, 200);
+  });
+  test("יומן שינויים: עריכה נרשמת עם ערך קודם וחדש; כניסות ומשתמשים נרשמים; דורש התחברות", async () => {
+    const admin = await adminToken();
+    const d = (await call("GET", "year/2027", null, admin)).data;
+    const row = d.rows[1];
+    await call("PUT", `year/2027/row/${row.id}`, { owner: "בודק יומן", priority: "2" }, admin);
+    await makeUser(admin, "v@test.local", "viewer");
+    const log = (await call("GET", "log", null, admin)).data;
+    assert.match(log.month, /^\d{4}-\d{2}$/);
+    const upd = log.entries.find((e) => e.action === "row.update");
+    assert.ok(upd, "row.update logged");
+    assert.ok(upd.changes.some((c) => c.f === "owner" && c.to === "בודק יומן"));
+    assert.ok(log.entries.some((e) => e.action === "login"));
+    assert.ok(log.entries.some((e) => e.action === "user.add" && /v@test.local/.test(e.text)));
+    assert.ok(Date.parse(log.entries[0].t) >= Date.parse(log.entries.at(-1).t), "newest first");
+    assert.equal((await call("GET", "log")).status, 401);
+  });
+});
