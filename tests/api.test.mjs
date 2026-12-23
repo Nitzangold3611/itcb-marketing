@@ -402,7 +402,7 @@ describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
     const admin = await adminToken();
     await makeUser(admin, "f@test.local", "editor");
     const r = await forgot("F@Test.local ");
-    assert.equal(r.status, 200); assert.equal(r.data.ok, true);
+    assert.equal(r.status, 200); assert.equal(r.data.via, "email");
     assert.equal(OUTBOX.length, 1);
     const m = OUTBOX[0];
     assert.deepEqual(m.to, ["f@test.local"]);
@@ -415,7 +415,7 @@ describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
 
   test("מייל שאינו רשום מקבל אותה תשובה בדיוק, ולא נשלח מייל", async () => {
     const r = await forgot("nobody@test.local");
-    assert.equal(r.status, 200); assert.deepEqual(r.data, { ok: true });
+    assert.equal(r.status, 200); assert.deepEqual(r.data, { ok: true, via: "email" });
     assert.equal(OUTBOX.length, 0);
   });
 
@@ -509,12 +509,33 @@ describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
     assert.equal(OUTBOX.length, 1, "no cooldown after a failed send");
   });
 
-  test("בלי מפתח Resend מוגדר – הודעה ברורה לפנות למנהל (503)", async () => {
+  test("ברירת מחדל בלי Resend: הבקשה מגיעה למנהל באתר, בלי מייל", async () => {
     const k = TEST_ENV.RESEND_API_KEY; delete TEST_ENV.RESEND_API_KEY;
     try {
-      const r = await forgot(TEST_ENV.ADMIN_EMAIL);
-      assert.equal(r.status, 503); assert.match(r.data.error, /פנה למנהל/);
+      const admin = await adminToken();
+      await makeUser(admin, "q@test.local", "viewer");
+      const r = await forgot("q@test.local");
+      assert.equal(r.status, 200); assert.deepEqual(r.data, { ok: true, via: "admin" });
+      const unknown = await forgot("nobody@test.local");
+      assert.deepEqual(unknown.data, { ok: true, via: "admin" }, "same answer for unknown email");
+      assert.equal(OUTBOX.length, 0);
+      const me = (await call("GET", "me", null, admin)).data;
+      assert.equal(me.resetRequests, 1);
+      const q = (await call("GET", "users", null, admin)).data.users.find((u) => u.username === "q@test.local");
+      assert.ok(q.resetRequestedAt);
+      // a viewer doesn't get the admin count
+      const viewer = await login("q@test.local", "OwnPassviewer9");
+      assert.equal((await call("GET", "me", null, viewer)).data.resetRequests, 0);
+      // admin resets the password -> request cleared
+      await call("PUT", "users/q@test.local", { password: "TempAgain123" }, admin);
+      assert.equal((await call("GET", "me", null, admin)).data.resetRequests, 0);
+      const log = (await call("GET", "log", null, admin)).data;
+      assert.ok(log.entries.some((e) => e.action === "password.request"));
     } finally { TEST_ENV.RESEND_API_KEY = k; }
+  });
+
+  test("עם Resend התשובה מציינת שליחה במייל", async () => {
+    assert.deepEqual((await forgot("nobody@test.local")).data, { ok: true, via: "email" });
   });
 
   test("הבקשה והאיפוס נרשמים ביומן השינויים, והשדות הפנימיים לא נחשפים", async () => {

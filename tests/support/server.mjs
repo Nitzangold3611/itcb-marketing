@@ -1,5 +1,6 @@
 // Local server: static files from public/ + the bundled API. Usage: node tests/support/server.mjs [port]
-import { OUTBOX } from "./env.mjs";
+import { OUTBOX, TEST_ENV } from "./env.mjs";
+if (process.env.NO_MAIL) delete TEST_ENV.RESEND_API_KEY; // run as a site without a mail service
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";

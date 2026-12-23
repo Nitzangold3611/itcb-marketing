@@ -1,6 +1,6 @@
 /* ITCB marketing plan – client */
 (() => {
-  const VERSION = "1.11.0";
+  const VERSION = "1.11.1";
   const STATUSES = ["לא החל", "בעבודה", "הסתיים", "הועבר לשנה אחרי", "בוטל"];
   const ROLE_LABEL = { admin: "מנהל", editor: "עורך", viewer: "צופה" };
   const COLS = [
@@ -234,8 +234,10 @@
       const btn = e.target.querySelector('[type="submit"]'), err = document.getElementById("fgErr"), ok = document.getElementById("fgOk");
       btn.disabled = true; err.textContent = ""; ok.classList.add("hidden");
       try {
-        await api("forgot", { method: "POST", body: { username: inp.value.trim() } });
-        ok.textContent = "אם המייל רשום במערכת, נשלח אליו עכשיו קישור לאיפוס הסיסמה. הקישור תקף לשעה. לא הגיע? בדוק גם בתיקיית הספאם.";
+        const r = await api("forgot", { method: "POST", body: { username: inp.value.trim() } });
+        ok.textContent = r.via === "admin"
+          ? "אם המייל רשום במערכת, הבקשה הועברה למנהל המערכת. הוא יאפס את הסיסמה וישלח לך סיסמה זמנית בוואטסאפ או במייל."
+          : "אם המייל רשום במערכת, נשלח אליו עכשיו קישור לאיפוס הסיסמה. הקישור תקף לשעה. לא הגיע? בדוק גם בתיקיית הספאם.";
         ok.classList.remove("hidden");
         btn.textContent = "שליחה חוזרת";
         setTimeout(() => { btn.disabled = false; }, 60000);
@@ -314,7 +316,7 @@
     try {
       const me = await api("me");
       if (gen !== bootGen) return;
-      S.user = me.user;
+      S.user = me.user; S.resetRequests = me.resetRequests || 0;
       if (S.user.mustChange) return renderFirstPassword("");
       const ys = await api("years");
       if (gen !== bootGen) return;
@@ -386,7 +388,7 @@
     t.innerHTML = S.years.map((y) => `<button data-v="${y}" class="${S.view === y ? "active" : ""}">${y}${lk(y)}</button>`).join("")
       + `<span class="sep"></span><button data-v="dash" class="${S.view === "dash" ? "active" : ""}">דשבורד</button><button data-v="gantt" class="${S.view === "gantt" ? "active" : ""}">גאנט</button><button data-v="compare" class="${S.view === "compare" ? "active" : ""}">השוואה בין שנים</button>`
       + `<button data-v="log" class="${S.view === "log" ? "active" : ""}">📜 יומן שינויים</button><button data-v="settings" class="${S.view === "settings" ? "active" : ""}">⚙ הגדרות</button>`
-      + (isAdmin() ? `<button data-v="users" class="${S.view === "users" ? "active" : ""}">ניהול משתמשים</button>
+      + (isAdmin() ? `<button data-v="users" class="${S.view === "users" ? "active" : ""}">ניהול משתמשים${S.resetRequests ? ` <span class="req-dot" title="בקשות איפוס סיסמה">${S.resetRequests}</span>` : ""}</button>
                       <button data-v="addyear" title="הוספת שנה חדשה">+ שנה</button>` : "");
     t.onclick = (e) => {
       const v = e.target.dataset.v; if (!v) return;
@@ -919,7 +921,7 @@
         <h2>משתמשים (${S.users.length})</h2>
         <div style="overflow-x:auto"><table class="simple"><thead><tr><th>שם</th><th>מייל</th><th>טלפון</th><th>הרשאה</th><th>כניסה אחרונה</th><th></th></tr></thead><tbody>
         ${S.users.map((u) => `<tr>
-          <td><b>${esc(u.name)}</b>${u.username === S.user.username ? ` <span class="role-tag">את/ה</span>` : ""}</td>
+          <td><b>${esc(u.name)}</b>${u.username === S.user.username ? ` <span class="role-tag">את/ה</span>` : ""}${u.resetRequestedAt ? ` <span class="req-tag" title="${esc(fmtDate(u.resetRequestedAt))}">🔑 ביקש איפוס סיסמה</span>` : ""}</td>
           <td dir="ltr" style="text-align:right">${esc(u.username)}</td>
           <td dir="ltr" style="text-align:right" class="muted">${esc(u.phone || "—")}</td>
           <td>${roleSel(u)}</td>
@@ -1431,6 +1433,7 @@
   const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.9 17.9A10.5 10.5 0 0 1 12 19C5.5 19 2 12 2 12a18 18 0 0 1 4.1-5.1M9.9 5.2A9.6 9.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.2 3.2M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20"/></svg>';
   // ================= v1.10: lock, settings (value lists, sections), activity log =================
   const VERSIONS = [
+    ["1.11.1", "23.12.2026", "\"שכחתי סיסמה\" פעיל כברירת מחדל: כל עוד לא הוגדר שירות מייל, הבקשה מגיעה למנהל באתר (סימון 🔑 בניהול משתמשים ומספר על הלשונית) והאיפוס מנקה אותה"],
     ["1.11.0", "23.12.2026", "קישור \"שכחתי סיסמה\" במסך הכניסה: קישור חד־פעמי לאיפוס נשלח למייל (תקף לשעה), ואיפוס סיסמה מנתק חיבורים קודמים של אותו משתמש"],
     ["1.10.0", "02.12.2026", "שכפול משימה בכפתור; ⚙ הגדרות לכל שנה: סעיפים (הוספה, עריכה, מחיקה עם העברת משימות) ורשימות ערכים לסטטוס, אחראי וקדימות (הוספה, שינוי שמעדכן את המשימות, מחיקה עם העברה); ערך חדש ישירות מהמשימה; נעילת שנה ע״י מנהל; 📜 יומן שינויים; פריסה לכל רוחב המסך וסרגל לשוניות בכמה שורות"],
     ["1.9.4", "25.11.2026", "פירוט כספי בדשבורד לפי סעיף › משימה › פירוט משימה"],
@@ -1539,7 +1542,7 @@
 
   // ---------- activity log ----------
   const LOG_LABELS = Object.assign(Object.fromEntries(COLS), { sectionId: "סעיף", startDate: "תחילת ביצוע", endDate: "סיום ביצוע", title: "שם הסעיף", detail: "פירוט הסעיף", name: "שם", phone: "טלפון", role: "הרשאה" });
-  const LOG_GROUPS = { tasks: ["row.add", "row.update", "row.delete", "row.duplicate"], sections: ["section.add", "section.update", "section.delete", "option.add", "option.rename", "option.delete", "year.create", "year.lock", "year.unlock"], users: ["user.add", "user.update", "user.delete", "password", "password.forgot", "password.reset"], login: ["login"] };
+  const LOG_GROUPS = { tasks: ["row.add", "row.update", "row.delete", "row.duplicate"], sections: ["section.add", "section.update", "section.delete", "option.add", "option.rename", "option.delete", "year.create", "year.lock", "year.unlock"], users: ["user.add", "user.update", "user.delete", "password", "password.forgot", "password.reset", "password.request"], login: ["login"] };
   const logBadge = (a) => a.endsWith(".add") || a === "year.create" || a === "row.duplicate" ? ["b-add", a === "row.duplicate" ? "שכפול" : "הוספה"] : a.endsWith(".delete") ? ["b-del", "מחיקה"] : a === "year.lock" ? ["b-lock", "נעילה"] : a === "year.unlock" ? ["b-lock", "פתיחה"] : a === "login" ? ["b-muted", "כניסה"] : ["b-upd", "עדכון"];
   const logVal = (f, v) => {
     if (v === null || v === undefined || v === "") return "—";

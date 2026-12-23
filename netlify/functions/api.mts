@@ -6,7 +6,7 @@ import seed from "./lib/seed.mjs";
 const store = () => getStore({ name: "itcb-marketing", consistency: "strong" });
 
 type Role = "admin" | "editor" | "viewer";
-interface User { username: string; name: string; phone?: string; mustChange?: boolean; role: Role; salt: string; hash: string; createdAt: string; lastLogin?: string; pwAt?: number; resetSentAt?: number }
+interface User { username: string; name: string; phone?: string; mustChange?: boolean; role: Role; salt: string; hash: string; createdAt: string; lastLogin?: string; pwAt?: number; resetSentAt?: number; resetRequestedAt?: string }
 interface Section { id: string; title: string; detail: string }
 interface Row { id: string; sectionId: string; [k: string]: string }
 interface YearDoc { sections: Section[]; rows: Row[]; updatedAt?: string; updatedBy?: string; budgetNumeric?: boolean; locked?: { by: string; at: string; note?: string } | null; options?: Record<string, string[]> }
@@ -85,7 +85,7 @@ async function getUsers(): Promise<User[]> {
   return users;
 }
 const saveUsers = (users: User[]) => store().setJSON("users", users);
-const publicUser = (u: User) => ({ username: u.username, name: u.name, phone: u.phone || "", mustChange: !!u.mustChange, role: u.role, createdAt: u.createdAt, lastLogin: u.lastLogin });
+const publicUser = (u: User) => ({ username: u.username, name: u.name, phone: u.phone || "", mustChange: !!u.mustChange, role: u.role, createdAt: u.createdAt, lastLogin: u.lastLogin, resetRequestedAt: u.resetRequestedAt || null });
 
 async function getYears(): Promise<string[]> {
   const s = store();
@@ -226,9 +226,17 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
     if (parts[0] === "forgot" && method === "POST") {
       const username = clean(body.username, 100).trim().toLowerCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username)) return err("כתובת מייל לא תקינה");
-      if (!Netlify.env.get("RESEND_API_KEY")) return err("איפוס סיסמה במייל עדיין לא הופעל. פנה למנהל המערכת לאיפוס.", 503);
       const users = await getUsers();
       const u = users.find((x) => x.username === username);
+      // default (no mail service configured): the request goes to the admins inside the site
+      if (!Netlify.env.get("RESEND_API_KEY")) {
+        if (u && !u.resetRequestedAt) {
+          u.resetRequestedAt = new Date().toISOString();
+          await saveUsers(users);
+          L.push({ t: u.resetRequestedAt, who: u.name || u.username, email: u.username, action: "password.request", text: "בקשת איפוס סיסמה מהמנהל" });
+        }
+        return json({ ok: true, via: "admin" });
+      }
       // same answer whether or not the email exists, so the form can't be used to discover users
       if (u && !(u.resetSentAt && Date.now() - u.resetSentAt < RESET_COOLDOWN_MS)) {
         const token = randomBytes(32).toString("base64url");
@@ -247,7 +255,7 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
         await saveUsers(users);
         L.push({ t: new Date().toISOString(), who: u.name || u.username, email: u.username, action: "password.forgot", text: "בקשת קישור לאיפוס סיסמה במייל" });
       }
-      return json({ ok: true });
+      return json({ ok: true, via: "email" });
     }
     if (parts[0] === "reset" && method === "POST") {
       const token = clean(body.token, 200);
@@ -263,7 +271,7 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
       Object.assign(u, hashPw(np));
       u.mustChange = false;
       u.pwAt = Date.now();
-      delete u.resetSentAt;
+      delete u.resetSentAt; delete u.resetRequestedAt;
       await saveUsers(users);
       await store().setJSON("resets", resets);
       L.push({ t: new Date().toISOString(), who: u.name || u.username, email: u.username, action: "password.reset", text: "איפוס סיסמה דרך קישור במייל" });
@@ -273,7 +281,10 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
     const me = await auth(req);
     if (!me) return err("נדרשת התחברות", 401);
 
-    if (parts[0] === "me") return json({ user: publicUser(me) });
+    if (parts[0] === "me") {
+      const resetRequests = me.role === "admin" ? (await getUsers()).filter((x) => x.resetRequestedAt).length : 0;
+      return json({ user: publicUser(me), resetRequests });
+    }
     const who = me.name || me.username;
     const log = (e: Omit<LogEntry, "t" | "who" | "email">) => L.push({ t: new Date().toISOString(), who, email: me.username, ...e });
     if (me.mustChange && parts[0] !== "password") return json({ error: "יש לבחור סיסמה חדשה לפני הכניסה", code: "MUST_CHANGE" }, 403);
@@ -325,6 +336,7 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
           Object.assign(u, hashPw(clean(body.password, 200)));
           u.mustChange = u.username !== me.username;
           if (u.mustChange) u.pwAt = Date.now();
+          delete u.resetRequestedAt;
         }
         await saveUsers(users);
         log({ action: "user.update", text: `עדכון משתמש ${u.username}${body.password ? " – איפוס סיסמה" : ""}`, changes: diffObj(before, { name: u.name, phone: u.phone || "", role: u.role }) });

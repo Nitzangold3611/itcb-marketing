@@ -4,11 +4,17 @@ The test server captures the mail the function would send through Resend
 (GET /__test/outbox), so the whole flow runs end to end without real email.
 """
 import json
+import os
 import re
+import socket
+import subprocess
+import time
 import urllib.request
 
+import pytest
+
 from playwright.sync_api import expect
-from conftest import login, shot, ADMIN
+from conftest import login, shot, goto_tab, ADMIN, ROOT
 
 
 def outbox(base_url):
@@ -102,3 +108,37 @@ def test_forgot_on_mobile(mobile_page, base_url):
     mobile_page.click("#forgotLink")
     expect(mobile_page.locator("#forgotForm button[type=submit]")).to_be_in_viewport()
     shot(mobile_page, "forgot-mobile")
+
+
+@pytest.fixture(scope="module")
+def nomail_url():
+    """A server that behaves like the live site before RESEND_API_KEY is set."""
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0)); port = so.getsockname()[1]
+    proc = subprocess.Popen(["node", str(ROOT / "tests/support/server.mjs"), str(port)], cwd=ROOT,
+                            env={**os.environ, "NO_MAIL": "1"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close(); break
+        except OSError:
+            time.sleep(0.1)
+    yield f"http://127.0.0.1:{port}"
+    proc.terminate(); proc.wait(timeout=5)
+
+
+def test_default_without_mail_service_goes_to_admin(page, nomail_url):
+    page.goto(nomail_url + "/")
+    page.click("#forgotLink")
+    page.fill("#fgEmail", ADMIN[0])
+    page.click("#forgotForm button[type=submit]")
+    expect(page.locator("#fgOk")).to_contain_text("הבקשה הועברה למנהל המערכת")
+    expect(page.locator("#fgErr")).to_have_text("")
+    shot(page, "forgot-admin-sent")
+    assert outbox(nomail_url) == []
+
+    page.click("#fgBack")
+    login(page, nomail_url)
+    expect(page.locator("nav.tabs button[data-v='users'] .req-dot")).to_have_text("1")
+    goto_tab(page, "users")
+    expect(page.locator(".req-tag")).to_contain_text("ביקש איפוס סיסמה")
+    shot(page, "forgot-admin-users")
