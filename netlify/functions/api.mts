@@ -1,12 +1,12 @@
 import type { Config, Context } from "@netlify/functions";
 import { getStore } from "@netlify/blobs";
-import { scryptSync, randomBytes, timingSafeEqual, createHmac, randomUUID } from "node:crypto";
+import { scryptSync, randomBytes, timingSafeEqual, createHmac, createHash, randomUUID } from "node:crypto";
 import seed from "./lib/seed.mjs";
 
 const store = () => getStore({ name: "itcb-marketing", consistency: "strong" });
 
 type Role = "admin" | "editor" | "viewer";
-interface User { username: string; name: string; phone?: string; mustChange?: boolean; role: Role; salt: string; hash: string; createdAt: string; lastLogin?: string }
+interface User { username: string; name: string; phone?: string; mustChange?: boolean; role: Role; salt: string; hash: string; createdAt: string; lastLogin?: string; pwAt?: number; resetSentAt?: number }
 interface Section { id: string; title: string; detail: string }
 interface Row { id: string; sectionId: string; [k: string]: string }
 interface YearDoc { sections: Section[]; rows: Row[]; updatedAt?: string; updatedBy?: string; budgetNumeric?: boolean; locked?: { by: string; at: string; note?: string } | null; options?: Record<string, string[]> }
@@ -60,7 +60,7 @@ const sign = (payload: object) => {
   const p = b64(JSON.stringify(payload));
   return `${p}.${createHmac("sha256", secret()).update(p).digest("base64url")}`;
 };
-const verify = (token: string): { u: string; exp: number; v: number } | null => {
+const verify = (token: string): { u: string; exp: number; v: number; iat?: number } | null => {
   const [p, s] = token.split(".");
   if (!p || !s) return null;
   const expect = createHmac("sha256", secret()).update(p).digest("base64url");
@@ -140,7 +140,10 @@ async function auth(req: Request): Promise<User | null> {
   const data = verify(token);
   if (!data) return null;
   const users = await getUsers();
-  return users.find((u) => u.username === data.u) || null;
+  const u = users.find((x) => x.username === data.u);
+  // a password reset ends every session opened before it
+  if (!u || (u.pwAt && (data.iat || 0) < u.pwAt)) return null;
+  return u;
 }
 const canEdit = (u: User) => u.role === "admin" || u.role === "editor";
 
@@ -164,6 +167,41 @@ function syncOptions(doc: YearDoc, row: Row) {
   }
 }
 
+// ---------- password reset by email (v1.11) ----------
+const RESET_MINUTES = 60;
+const RESET_COOLDOWN_MS = 60e3;
+const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+async function getResets(): Promise<Record<string, { u: string; exp: number }>> {
+  const all = ((await store().get("resets", { type: "json" })) as Record<string, { u: string; exp: number }>) || {};
+  for (const [k, v] of Object.entries(all)) if (!v || v.exp < Date.now()) delete all[k];
+  return all;
+}
+// the link goes back to the address the user came from, but only to hosts of this site
+function siteOrigin(req: Request) {
+  const host = (req.headers.get("x-forwarded-host") || req.headers.get("host") || "").toLowerCase();
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host)) return `http://${host}`;
+  if (/^[a-z0-9.-]+\.(itcb\.org\.il|netlify\.app)$/.test(host)) return `https://${host}`;
+  return (Netlify.env.get("URL") || "https://itcb-marketing.itcb.org.il").replace(/\/$/, "");
+}
+async function sendMail(to: string, subject: string, html: string) {
+  const res = await fetch(Netlify.env.get("RESEND_API_URL") || "https://api.resend.com/emails", {
+    method: "POST",
+    headers: { authorization: `Bearer ${Netlify.env.get("RESEND_API_KEY")}`, "content-type": "application/json" },
+    body: JSON.stringify({ from: Netlify.env.get("MAIL_FROM") || "ITCB <noreply@itcb.org.il>", to: [to], subject, html }),
+  });
+  if (!res.ok) throw new Error(`resend ${res.status}: ${(await res.text()).slice(0, 300)}`);
+}
+const escHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+const resetMail = (name: string, link: string) => `<!doctype html><html dir="rtl" lang="he"><body style="margin:0;background:#f3f5fa;font-family:Arial,Helvetica,sans-serif;color:#1d2440">
+<div style="max-width:520px;margin:24px auto;background:#fff;border-radius:16px;padding:28px 26px;direction:rtl;text-align:right">
+<h2 style="margin:0 0 12px;font-size:20px;color:#1f2a5c">איפוס סיסמה</h2>
+<p style="margin:0 0 10px;font-size:15px;line-height:1.6">שלום ${escHtml(name)},</p>
+<p style="margin:0 0 18px;font-size:15px;line-height:1.6">קיבלנו בקשה לאיפוס הסיסמה שלך למערכת ניהול תוכנית השיווק של ITCB. לבחירת סיסמה חדשה לחץ על הכפתור:</p>
+<p style="margin:0 0 18px"><a href="${link}" style="display:inline-block;background:#1f2a5c;color:#fff;text-decoration:none;font-weight:bold;padding:12px 22px;border-radius:10px">בחירת סיסמה חדשה</a></p>
+<p style="margin:0 0 8px;font-size:13px;color:#5b6380;line-height:1.6">הקישור תקף לשעה אחת ולשימוש אחד בלבד.</p>
+<p style="margin:0;font-size:13px;color:#5b6380;line-height:1.6">אם לא ביקשת איפוס, אפשר להתעלם מהמייל הזה. הסיסמה שלך לא תשתנה.</p>
+</div></body></html>`;
+
 async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Response> {
   try {
     const url = new URL(req.url);
@@ -180,8 +218,56 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
       u.lastLogin = new Date().toISOString();
       await saveUsers(users);
       L.push({ t: u.lastLogin, who: u.name || u.username, email: u.username, action: "login", text: "כניסה למערכת" });
-      const token = sign({ u: u.username, exp: Date.now() + SESSION_HOURS * 3600e3, v: 1 });
+      const token = sign({ u: u.username, iat: Date.now(), exp: Date.now() + SESSION_HOURS * 3600e3, v: 1 });
       return json({ token, user: publicUser(u) });
+    }
+
+    // ---- public: forgot password -> one-time link by email (v1.11) ----
+    if (parts[0] === "forgot" && method === "POST") {
+      const username = clean(body.username, 100).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username)) return err("כתובת מייל לא תקינה");
+      if (!Netlify.env.get("RESEND_API_KEY")) return err("איפוס סיסמה במייל עדיין לא הופעל. פנה למנהל המערכת לאיפוס.", 503);
+      const users = await getUsers();
+      const u = users.find((x) => x.username === username);
+      // same answer whether or not the email exists, so the form can't be used to discover users
+      if (u && !(u.resetSentAt && Date.now() - u.resetSentAt < RESET_COOLDOWN_MS)) {
+        const token = randomBytes(32).toString("base64url");
+        const resets = await getResets();
+        for (const [k, v] of Object.entries(resets)) if (v.u === u.username) delete resets[k];
+        resets[sha(token)] = { u: u.username, exp: Date.now() + RESET_MINUTES * 60e3 };
+        const link = `${siteOrigin(req)}/#reset=${token}`;
+        try {
+          await sendMail(u.username, "ITCB · איפוס סיסמה למערכת תוכנית השיווק", resetMail(u.name || u.username, link));
+        } catch (e) {
+          console.error("reset mail failed", e);
+          return err("שליחת המייל נכשלה. נסה שוב בעוד כמה דקות או פנה למנהל המערכת.", 502);
+        }
+        await store().setJSON("resets", resets);
+        u.resetSentAt = Date.now();
+        await saveUsers(users);
+        L.push({ t: new Date().toISOString(), who: u.name || u.username, email: u.username, action: "password.forgot", text: "בקשת קישור לאיפוס סיסמה במייל" });
+      }
+      return json({ ok: true });
+    }
+    if (parts[0] === "reset" && method === "POST") {
+      const token = clean(body.token, 200);
+      const resets = await getResets();
+      const entry = token ? resets[sha(token)] : undefined;
+      if (!entry) return err("הקישור לאיפוס אינו תקף או שכבר נעשה בו שימוש. בקש קישור חדש.", 400);
+      const np = clean(body.next, 200);
+      if (np.length < 8) return err("הסיסמה החדשה חייבת להכיל לפחות 8 תווים");
+      const users = await getUsers();
+      const u = users.find((x) => x.username === entry.u);
+      delete resets[sha(token)];
+      if (!u) { await store().setJSON("resets", resets); return err("הקישור לאיפוס אינו תקף או שכבר נעשה בו שימוש. בקש קישור חדש.", 400); }
+      Object.assign(u, hashPw(np));
+      u.mustChange = false;
+      u.pwAt = Date.now();
+      delete u.resetSentAt;
+      await saveUsers(users);
+      await store().setJSON("resets", resets);
+      L.push({ t: new Date().toISOString(), who: u.name || u.username, email: u.username, action: "password.reset", text: "איפוס סיסמה דרך קישור במייל" });
+      return json({ ok: true, username: u.username });
     }
 
     const me = await auth(req);
@@ -238,6 +324,7 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
           if (String(body.password).length < 8) return err("הסיסמה חייבת להכיל לפחות 8 תווים");
           Object.assign(u, hashPw(clean(body.password, 200)));
           u.mustChange = u.username !== me.username;
+          if (u.mustChange) u.pwAt = Date.now();
         }
         await saveUsers(users);
         log({ action: "user.update", text: `עדכון משתמש ${u.username}${body.password ? " – איפוס סיסמה" : ""}`, changes: diffObj(before, { name: u.name, phone: u.phone || "", role: u.role }) });

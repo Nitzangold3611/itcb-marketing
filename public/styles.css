@@ -393,3 +393,8 @@ nav.tabs{flex-wrap:wrap;overflow:visible;row-gap:2px}
 .log-table ul.chg{margin:4px 0 0;padding-inline-start:18px;font-size:13px;color:var(--ink-2)}
 .log-table ul.chg s{color:var(--ink-3)}
 @media (max-width:1000px){.settings-grid{grid-template-columns:1fr}}
+
+/* v1.11 forgot / reset password */
+.login-links{text-align:center;margin-top:14px}
+.login-links .linkbtn{font-size:13px;margin:0}
+.ok-msg{background:#e7f6f3;color:#0b6b62;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.55;margin:0 0 12px}

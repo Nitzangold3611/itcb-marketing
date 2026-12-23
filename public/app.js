@@ -1,6 +1,6 @@
 /* ITCB marketing plan – client */
 (() => {
-  const VERSION = "1.10.0";
+  const VERSION = "1.11.0";
   const STATUSES = ["לא החל", "בעבודה", "הסתיים", "הועבר לשנה אחרי", "בוטל"];
   const ROLE_LABEL = { admin: "מנהל", editor: "עורך", viewer: "צופה" };
   const COLS = [
@@ -188,7 +188,7 @@
   }
 
   // ---------- auth ----------
-  function renderLogin() {
+  function renderLogin(notice, prefill) {
     $app.innerHTML = `
       <div class="login-wrap"><form class="login-card" id="loginForm">
         <img src="/logo.png" alt="ITCB">
@@ -197,8 +197,12 @@
         <div class="field"><label for="u">מייל</label><input class="input" id="u" type="email" autocomplete="username" dir="ltr" required></div>
         <div class="field"><label for="p">סיסמה</label><input class="input" id="p" type="password" autocomplete="current-password" dir="ltr" required></div>
         <div class="err" id="loginErr"></div>
+        <div class="ok-msg ${notice ? "" : "hidden"}" id="loginOk">${esc(notice || "")}</div>
         <button class="btn primary block" type="submit">כניסה</button>
+        <div class="login-links"><button type="button" class="linkbtn" id="forgotLink">שכחתי סיסמה</button></div>
       </form></div>`;
+    if (prefill) document.getElementById("u").value = prefill;
+    document.getElementById("forgotLink").onclick = () => renderForgot(document.getElementById("u").value);
     document.getElementById("loginForm").onsubmit = async (e) => {
       e.preventDefault();
       const btn = e.target.querySelector("button"); btn.disabled = true;
@@ -209,6 +213,61 @@
         await boot();
       } catch (er) { document.getElementById("loginErr").textContent = er.message; btn.disabled = false; }
     };
+  }
+  // v1.11: forgot password -> one-time link by email
+  function renderForgot(email) {
+    $app.innerHTML = `
+      <div class="login-wrap"><form class="login-card" id="forgotForm">
+        <img src="/logo.png" alt="ITCB">
+        <h1>שכחתי סיסמה</h1>
+        <p class="sub">הזן את המייל שאיתו אתה נכנס למערכת, ונשלח אליך קישור לבחירת סיסמה חדשה.</p>
+        <div class="field"><label for="fgEmail">מייל</label><input class="input" id="fgEmail" type="email" autocomplete="username" dir="ltr" required value="${esc(email || "")}"></div>
+        <div class="err" id="fgErr"></div>
+        <div class="ok-msg hidden" id="fgOk"></div>
+        <button class="btn primary block" type="submit">שליחת קישור לאיפוס</button>
+        <button class="btn ghost block" type="button" id="fgBack" style="margin-top:8px">חזרה לכניסה</button>
+      </form></div>`;
+    const inp = document.getElementById("fgEmail");
+    document.getElementById("fgBack").onclick = () => renderLogin("", inp.value.trim());
+    document.getElementById("forgotForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = e.target.querySelector('[type="submit"]'), err = document.getElementById("fgErr"), ok = document.getElementById("fgOk");
+      btn.disabled = true; err.textContent = ""; ok.classList.add("hidden");
+      try {
+        await api("forgot", { method: "POST", body: { username: inp.value.trim() } });
+        ok.textContent = "אם המייל רשום במערכת, נשלח אליו עכשיו קישור לאיפוס הסיסמה. הקישור תקף לשעה. לא הגיע? בדוק גם בתיקיית הספאם.";
+        ok.classList.remove("hidden");
+        btn.textContent = "שליחה חוזרת";
+        setTimeout(() => { btn.disabled = false; }, 60000);
+      } catch (er) { err.textContent = er.message; btn.disabled = false; }
+    };
+    inp.focus();
+  }
+  function renderReset(token) {
+    $app.innerHTML = `
+      <div class="login-wrap"><form class="login-card" id="resetForm">
+        <img src="/logo.png" alt="ITCB">
+        <h1>בחירת סיסמה חדשה</h1>
+        <p class="sub">בחר סיסמה חדשה למערכת ניהול תוכנית השיווק.</p>
+        <div class="field"><label for="rsNew">סיסמה חדשה (8 תווים לפחות)</label><input class="input" id="rsNew" type="password" dir="ltr" minlength="8" autocomplete="new-password" required></div>
+        <div class="field"><label for="rsAgain">אימות הסיסמה החדשה</label><input class="input" id="rsAgain" type="password" dir="ltr" autocomplete="new-password" required></div>
+        <div class="err" id="rsErr"></div>
+        <button class="btn primary block" type="submit">שמירת הסיסמה</button>
+        <div class="login-links"><button type="button" class="linkbtn" id="rsForgot">בקשת קישור חדש</button></div>
+      </form></div>`;
+    document.getElementById("rsForgot").onclick = () => renderForgot("");
+    document.getElementById("resetForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const n = document.getElementById("rsNew").value, a = document.getElementById("rsAgain").value, err = document.getElementById("rsErr");
+      if (n !== a) { err.textContent = "הסיסמאות אינן תואמות"; return; }
+      const btn = e.target.querySelector('[type="submit"]'); btn.disabled = true;
+      try {
+        const r = await api("reset", { method: "POST", body: { token, next: n } });
+        renderLogin("הסיסמה עודכנה. אפשר להיכנס עם הסיסמה החדשה.", r.username);
+        document.getElementById("p").focus();
+      } catch (er) { err.textContent = er.message; btn.disabled = false; }
+    };
+    document.getElementById("rsNew").focus();
   }
   function logout() { S.token = null; S.user = null; store.del("itcb_token"); S.docs = {}; renderLogin(); }
 
@@ -240,14 +299,25 @@
     document.getElementById(temp ? "fpNew" : "fpCur").focus();
   }
 
+  let bootGen = 0;
   async function boot() {
+    const gen = ++bootGen; // a newer boot (e.g. reset link) wins over one still loading
+    const rm = /^#reset=([\w-]{20,})$/.exec(location.hash);
+    if (rm) {
+      // the email link: drop the token from the address bar and history, then show the reset form
+      history.replaceState(null, "", location.pathname + location.search);
+      S.token = null; S.user = null; store.del("itcb_token");
+      return renderReset(rm[1]);
+    }
     if (!S.token) return renderLogin();
     $app.innerHTML = `<div class="loading">טוען…</div>`;
     try {
       const me = await api("me");
+      if (gen !== bootGen) return;
       S.user = me.user;
       if (S.user.mustChange) return renderFirstPassword("");
       const ys = await api("years");
+      if (gen !== bootGen) return;
       S.years = ys.years; S.locked = ys.locked || {};
       S.sort = store.get("itcb_sort") || "plan";
       S.moneyPrio = store.get("itcb_mprio") || "";
@@ -257,7 +327,7 @@
         : S.years.includes(thisYear) ? thisYear : S.years[S.years.length - 1];
       if (S.view === "users" && !isAdmin()) S.view = S.years[S.years.length - 1];
       renderShell();
-    } catch (e) { if (S.token) $app.innerHTML = `<div class="loading">${esc(e.message)}</div>`; }
+    } catch (e) { if (S.token && gen === bootGen) $app.innerHTML = `<div class="loading">${esc(e.message)}</div>`; }
   }
 
   // ---------- shell ----------
@@ -370,6 +440,7 @@
       m.innerHTML = `<div class="loading">טוען את ${esc(S.view)}…</div>`;
       try { S.docs[S.view] = await api("year/" + S.view); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
     }
+    if (!m.isConnected) return; // left this screen while loading (e.g. reset link)
     renderYear(m, S.view);
   }
 
@@ -789,6 +860,7 @@
     m.innerHTML = `<div class="loading">טוען…</div>`;
     try { await Promise.all(S.years.filter((y) => !S.docs[y]).map(async (y) => (S.docs[y] = await api("year/" + y)))); }
     catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
+    if (!m.isConnected) return;
     const cards = S.years.map((y) => {
       const d = S.docs[y]; const c = counts(d.rows);
       const pct = c.total ? Math.round((c["הסתיים"] / c.total) * 100) : 0;
@@ -824,6 +896,7 @@
     m.onclick = null;
     m.innerHTML = `<div class="loading">טוען משתמשים…</div>`;
     try { S.users = (await api("users")).users; } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
+    if (!m.isConnected) return;
     const roleSel = (u) => `<select class="input" style="width:auto" data-role="${esc(u.username)}">${Object.entries(ROLE_LABEL).map(([k, l]) => `<option value="${k}" ${u.role === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
     m.innerHTML = `
       <div class="panel">
@@ -1099,6 +1172,7 @@
     m.onclick = null; m.onchange = null;
     m.innerHTML = `<div class="loading">טוען דשבורד…</div>`;
     try { await ensureDocs(S.years); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
+    if (!m.isConnected) return;
     const y = dashYear();
     const doc = S.docs[y];
     const c = counts(doc.rows);
@@ -1271,6 +1345,7 @@
     const y = S.ganttYear && S.years.includes(S.ganttYear) ? S.ganttYear : dashYear();
     S.ganttYear = y;
     if (!S.docs[y]) { m.innerHTML = `<div class="loading">טוען…</div>`; try { await ensureDocs([y]); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; } }
+    if (!m.isConnected) return;
     const doc = S.docs[y];
     if (S.ganttSection && !doc.sections.some((s) => s.id === S.ganttSection)) S.ganttSection = "";
     const N = daysIn(Number(y));
@@ -1356,6 +1431,7 @@
   const EYE_OFF = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.9 17.9A10.5 10.5 0 0 1 12 19C5.5 19 2 12 2 12a18 18 0 0 1 4.1-5.1M9.9 5.2A9.6 9.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.2 3.2M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20"/></svg>';
   // ================= v1.10: lock, settings (value lists, sections), activity log =================
   const VERSIONS = [
+    ["1.11.0", "23.12.2026", "קישור \"שכחתי סיסמה\" במסך הכניסה: קישור חד־פעמי לאיפוס נשלח למייל (תקף לשעה), ואיפוס סיסמה מנתק חיבורים קודמים של אותו משתמש"],
     ["1.10.0", "02.12.2026", "שכפול משימה בכפתור; ⚙ הגדרות לכל שנה: סעיפים (הוספה, עריכה, מחיקה עם העברת משימות) ורשימות ערכים לסטטוס, אחראי וקדימות (הוספה, שינוי שמעדכן את המשימות, מחיקה עם העברה); ערך חדש ישירות מהמשימה; נעילת שנה ע״י מנהל; 📜 יומן שינויים; פריסה לכל רוחב המסך וסרגל לשוניות בכמה שורות"],
     ["1.9.4", "25.11.2026", "פירוט כספי בדשבורד לפי סעיף › משימה › פירוט משימה"],
     ["1.9.3", "25.11.2026", "סינון הסיכום הכספי לפי קדימות בדשבורד ובהשוואה בין שנים"],
@@ -1390,6 +1466,7 @@
     const y = S.setYear;
     // always load the latest data when the screen opens (others may have changed it)
     if (fresh || !S.docs[y]) { if (!S.docs[y]) m.innerHTML = `<div class="loading">טוען…</div>`; try { setLocked(y, await api("year/" + y)); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; } }
+    if (!m.isConnected) return;
     const doc = S.docs[y], ed = canEdit(y);
     S.setField = S.setField || "status";
     const field = S.setField;
@@ -1462,7 +1539,7 @@
 
   // ---------- activity log ----------
   const LOG_LABELS = Object.assign(Object.fromEntries(COLS), { sectionId: "סעיף", startDate: "תחילת ביצוע", endDate: "סיום ביצוע", title: "שם הסעיף", detail: "פירוט הסעיף", name: "שם", phone: "טלפון", role: "הרשאה" });
-  const LOG_GROUPS = { tasks: ["row.add", "row.update", "row.delete", "row.duplicate"], sections: ["section.add", "section.update", "section.delete", "option.add", "option.rename", "option.delete", "year.create", "year.lock", "year.unlock"], users: ["user.add", "user.update", "user.delete", "password"], login: ["login"] };
+  const LOG_GROUPS = { tasks: ["row.add", "row.update", "row.delete", "row.duplicate"], sections: ["section.add", "section.update", "section.delete", "option.add", "option.rename", "option.delete", "year.create", "year.lock", "year.unlock"], users: ["user.add", "user.update", "user.delete", "password", "password.forgot", "password.reset"], login: ["login"] };
   const logBadge = (a) => a.endsWith(".add") || a === "year.create" || a === "row.duplicate" ? ["b-add", a === "row.duplicate" ? "שכפול" : "הוספה"] : a.endsWith(".delete") ? ["b-del", "מחיקה"] : a === "year.lock" ? ["b-lock", "נעילה"] : a === "year.unlock" ? ["b-lock", "פתיחה"] : a === "login" ? ["b-muted", "כניסה"] : ["b-upd", "עדכון"];
   const logVal = (f, v) => {
     if (v === null || v === undefined || v === "") return "—";
@@ -1475,6 +1552,7 @@
     m.innerHTML = `<div class="loading">טוען…</div>`;
     let data;
     try { data = await api("log" + (S.logF.month ? `?month=${S.logF.month}` : "")); } catch (e) { m.innerHTML = `<div class="loading">${esc(e.message)}</div>`; return; }
+    if (!m.isConnected) return;
     const F = S.logF; F.month = data.month || "";
     const all = data.entries || [];
     const whos = [...new Set(all.map((e) => e.who))].sort((a, b) => a.localeCompare(b, "he")), years = [...new Set(all.map((e) => e.year).filter(Boolean))].sort();
@@ -1530,6 +1608,8 @@
     });
   }
   new MutationObserver(() => addEyes()).observe(document.body, { childList: true, subtree: true });
+  // the reset link can land in a tab where the site is already open (only the hash changes)
+  window.addEventListener("hashchange", () => { if (/^#reset=/.test(location.hash)) boot(); });
 
   boot();
 })();

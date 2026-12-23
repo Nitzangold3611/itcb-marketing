@@ -1,7 +1,7 @@
 // API tests – run against the real function code with an in-memory store.
 // node --test tests/api.test.mjs   (after: node tests/support/build.mjs)
 import "./support/env.mjs";
-import { TEST_ENV } from "./support/env.mjs";
+import { TEST_ENV, OUTBOX, MAIL } from "./support/env.mjs";
 import { test, describe, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -29,7 +29,7 @@ async function makeUser(admin, email, role, pw = "TempPass123") {
   return login(email, np);
 }
 
-beforeEach(() => __reset());
+beforeEach(() => { __reset(); OUTBOX.length = 0; MAIL.fail = false; });
 
 describe("אימות וכניסה", () => {
   test("כניסה עם סיסמה שגויה נדחית (401)", async () => {
@@ -391,5 +391,140 @@ describe("v1.10: שכפול, רשימות ערכים, נעילת שנה, יומ�
     assert.ok(log.entries.some((e) => e.action === "user.add" && /v@test.local/.test(e.text)));
     assert.ok(Date.parse(log.entries[0].t) >= Date.parse(log.entries.at(-1).t), "newest first");
     assert.equal((await call("GET", "log")).status, 401);
+  });
+});
+
+describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
+  const tokenFrom = (mail) => /#reset=([\w-]+)/.exec(mail.html)[1];
+  const forgot = (u) => call("POST", "forgot", { username: u });
+
+  test("בקשה למייל רשום שולחת מייל אחד עם קישור, מהשולח המוגדר", async () => {
+    const admin = await adminToken();
+    await makeUser(admin, "f@test.local", "editor");
+    const r = await forgot("F@Test.local ");
+    assert.equal(r.status, 200); assert.equal(r.data.ok, true);
+    assert.equal(OUTBOX.length, 1);
+    const m = OUTBOX[0];
+    assert.deepEqual(m.to, ["f@test.local"]);
+    assert.equal(m.from, TEST_ENV.MAIL_FROM);
+    assert.equal(m.auth, "Bearer " + TEST_ENV.RESEND_API_KEY);
+    assert.match(m.subject, /איפוס סיסמה/);
+    assert.match(m.html, /dir="rtl"/);
+    assert.ok(tokenFrom(m).length >= 40, "long random token");
+  });
+
+  test("מייל שאינו רשום מקבל אותה תשובה בדיוק, ולא נשלח מייל", async () => {
+    const r = await forgot("nobody@test.local");
+    assert.equal(r.status, 200); assert.deepEqual(r.data, { ok: true });
+    assert.equal(OUTBOX.length, 0);
+  });
+
+  test("מייל לא תקין נדחה (400)", async () => {
+    assert.equal((await forgot("not-an-email")).status, 400);
+  });
+
+  test("הגבלת קצב: בקשה שנייה בתוך דקה לא שולחת מייל נוסף", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const r = await forgot(TEST_ENV.ADMIN_EMAIL);
+    assert.equal(r.status, 200);
+    assert.equal(OUTBOX.length, 1);
+  });
+
+  test("איפוס עם הקישור: הסיסמה מתחלפת, הישנה לא עובדת והקישור חד־פעמי", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const token = tokenFrom(OUTBOX[0]);
+    const r = await call("POST", "reset", { token, next: "BrandNew123" });
+    assert.equal(r.status, 200); assert.equal(r.data.username, TEST_ENV.ADMIN_EMAIL);
+    assert.equal((await call("POST", "login", { username: TEST_ENV.ADMIN_EMAIL, password: TEST_ENV.ADMIN_PASSWORD })).status, 401);
+    assert.ok(await login(TEST_ENV.ADMIN_EMAIL, "BrandNew123"));
+    const again = await call("POST", "reset", { token, next: "Another1234" });
+    assert.equal(again.status, 400);
+    assert.match(again.data.error, /אינו תקף/);
+  });
+
+  test("איפוס מנתק חיבורים שנפתחו לפניו", async () => {
+    const old = await adminToken();
+    assert.equal((await call("GET", "me", null, old)).status, 200);
+    await new Promise((r) => setTimeout(r, 5));
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    await call("POST", "reset", { token: tokenFrom(OUTBOX[0]), next: "BrandNew123" });
+    assert.equal((await call("GET", "me", null, old)).status, 401);
+    const fresh = await login(TEST_ENV.ADMIN_EMAIL, "BrandNew123");
+    assert.equal((await call("GET", "me", null, fresh)).status, 200);
+  });
+
+  test("משתמש שחייב להחליף סיסמה ראשונית: איפוס במייל משחרר אותו", async () => {
+    const admin = await adminToken();
+    await call("POST", "users", { name: "n", username: "n@test.local", password: "TempPass123", role: "viewer" }, admin);
+    await forgot("n@test.local");
+    await call("POST", "reset", { token: tokenFrom(OUTBOX[0]), next: "MyOwnPass99" });
+    const r = await call("POST", "login", { username: "n@test.local", password: "MyOwnPass99" });
+    assert.equal(r.data.user.mustChange, false);
+  });
+
+  test("קישור חדש מבטל את הקודם", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const first = tokenFrom(OUTBOX[0]);
+    // skip the 60s cooldown by rewinding resetSentAt
+    const { getStore } = await import("./support/blobs-mock.mjs");
+    const st = getStore({ name: "itcb-marketing" });
+    const users = await st.get("users", { type: "json" });
+    users[0].resetSentAt = Date.now() - 120e3; await st.setJSON("users", users);
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    assert.equal(OUTBOX.length, 2);
+    assert.equal((await call("POST", "reset", { token: first, next: "BrandNew123" })).status, 400);
+    assert.equal((await call("POST", "reset", { token: tokenFrom(OUTBOX[1]), next: "BrandNew123" })).status, 200);
+  });
+
+  test("קישור שפג תוקפו (שעה) נדחה", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const { getStore } = await import("./support/blobs-mock.mjs");
+    const st = getStore({ name: "itcb-marketing" });
+    const resets = await st.get("resets", { type: "json" });
+    for (const k of Object.keys(resets)) resets[k].exp = Date.now() - 1;
+    await st.setJSON("resets", resets);
+    assert.equal((await call("POST", "reset", { token: tokenFrom(OUTBOX[0]), next: "BrandNew123" })).status, 400);
+  });
+
+  test("סיסמה קצרה או טוקן מזויף נדחים", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    assert.equal((await call("POST", "reset", { token: tokenFrom(OUTBOX[0]), next: "short" })).status, 400);
+    assert.equal((await call("POST", "reset", { token: "x".repeat(43), next: "BrandNew123" })).status, 400);
+    assert.equal((await call("POST", "reset", { next: "BrandNew123" })).status, 400);
+  });
+
+  test("טוקן לא נשמר כטקסט גלוי באחסון", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const { getStore } = await import("./support/blobs-mock.mjs");
+    const raw = JSON.stringify(await getStore({ name: "itcb-marketing" }).get("resets", { type: "json" }));
+    assert.ok(!raw.includes(tokenFrom(OUTBOX[0])));
+  });
+
+  test("כשל בשירות המייל מחזיר שגיאה ולא משאיר קישור פעיל", async () => {
+    MAIL.fail = true;
+    const r = await forgot(TEST_ENV.ADMIN_EMAIL);
+    assert.equal(r.status, 502);
+    MAIL.fail = false;
+    assert.equal((await forgot(TEST_ENV.ADMIN_EMAIL)).status, 200);
+    assert.equal(OUTBOX.length, 1, "no cooldown after a failed send");
+  });
+
+  test("בלי מפתח Resend מוגדר – הודעה ברורה לפנות למנהל (503)", async () => {
+    const k = TEST_ENV.RESEND_API_KEY; delete TEST_ENV.RESEND_API_KEY;
+    try {
+      const r = await forgot(TEST_ENV.ADMIN_EMAIL);
+      assert.equal(r.status, 503); assert.match(r.data.error, /פנה למנהל/);
+    } finally { TEST_ENV.RESEND_API_KEY = k; }
+  });
+
+  test("הבקשה והאיפוס נרשמים ביומן השינויים, והשדות הפנימיים לא נחשפים", async () => {
+    await forgot(TEST_ENV.ADMIN_EMAIL);
+    await call("POST", "reset", { token: tokenFrom(OUTBOX[0]), next: "BrandNew123" });
+    const t = await login(TEST_ENV.ADMIN_EMAIL, "BrandNew123");
+    const log = (await call("GET", "log", null, t)).data;
+    assert.ok(log.entries.some((e) => e.action === "password.forgot"));
+    assert.ok(log.entries.some((e) => e.action === "password.reset"));
+    const users = (await call("GET", "users", null, t)).data.users;
+    assert.ok(users.every((u) => !("pwAt" in u) && !("resetSentAt" in u) && !("hash" in u)));
   });
 });

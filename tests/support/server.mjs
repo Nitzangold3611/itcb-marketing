@@ -1,5 +1,5 @@
 // Local server: static files from public/ + the bundled API. Usage: node tests/support/server.mjs [port]
-import "./env.mjs";
+import { OUTBOX } from "./env.mjs";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +11,7 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/cs
 const port = Number(process.argv[2] || 8899);
 http.createServer(async (req, res) => {
   try {
+    if (req.url === "/__test/outbox") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(OUTBOX)); return; }
     if (req.url.startsWith("/api/")) {
       let body = ""; for await (const c of req) body += c;
       const r = await handler(new Request("http://localhost" + req.url, {
