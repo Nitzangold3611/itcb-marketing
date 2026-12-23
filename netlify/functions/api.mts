@@ -84,6 +84,12 @@ async function getUsers(): Promise<User[]> {
   }
   return users;
 }
+function envAdminMatch(username: string, password: string) {
+  const e = (Netlify.env.get("ADMIN_EMAIL") || "").trim().toLowerCase(), p = Netlify.env.get("ADMIN_PASSWORD") || "";
+  if (!e || p.length < 8 || username !== e) return false;
+  const a = createHash("sha256").update(password).digest(), b = createHash("sha256").update(p).digest();
+  return timingSafeEqual(a, b);
+}
 const saveUsers = (users: User[]) => store().setJSON("users", users);
 const publicUser = (u: User) => ({ username: u.username, name: u.name, phone: u.phone || "", mustChange: !!u.mustChange, role: u.role, createdAt: u.createdAt, lastLogin: u.lastLogin, resetRequestedAt: u.resetRequestedAt || null });
 
@@ -213,8 +219,17 @@ async function handle(req: Request, context: Context, L: LogEntry[]): Promise<Re
     if (parts[0] === "login" && method === "POST") {
       const users = await getUsers();
       const username = clean(body.username, 100).trim().toLowerCase();
-      const u = users.find((x) => x.username === username);
-      if (!u || !checkPw(clean(body.password, 200), u)) return err("מייל או סיסמה שגויים", 401);
+      const password = clean(body.password, 200);
+      let u = users.find((x) => x.username === username);
+      // Break-glass (v1.11.2): the admin email + password set in Netlify env vars always work.
+      // Only whoever controls the Netlify project can set them. It creates or updates that admin.
+      if (envAdminMatch(username, password) && !(u && checkPw(password, u))) {
+        if (!u) { u = { username, name: Netlify.env.get("ADMIN_NAME") || "מנהל מערכת", role: "admin", ...hashPw(password), createdAt: new Date().toISOString() }; users.push(u); }
+        else Object.assign(u, hashPw(password), { role: "admin" as Role });
+        u.mustChange = false; u.pwAt = Date.now(); delete u.resetRequestedAt;
+        L.push({ t: new Date().toISOString(), who: u.name || u.username, email: u.username, action: "password.reset", text: "כניסת חירום עם פרטי המנהל שהוגדרו ב-Netlify" });
+      }
+      if (!u || !checkPw(password, u)) return err("מייל או סיסמה שגויים", 401);
       u.lastLogin = new Date().toISOString();
       await saveUsers(users);
       L.push({ t: u.lastLogin, who: u.name || u.username, email: u.username, action: "login", text: "כניסה למערכת" });

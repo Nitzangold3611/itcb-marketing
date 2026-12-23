@@ -431,12 +431,14 @@ describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
   });
 
   test("איפוס עם הקישור: הסיסמה מתחלפת, הישנה לא עובדת והקישור חד־פעמי", async () => {
-    await forgot(TEST_ENV.ADMIN_EMAIL);
+    const admin = await adminToken();
+    await makeUser(admin, "r@test.local", "editor");
+    await forgot("r@test.local");
     const token = tokenFrom(OUTBOX[0]);
     const r = await call("POST", "reset", { token, next: "BrandNew123" });
-    assert.equal(r.status, 200); assert.equal(r.data.username, TEST_ENV.ADMIN_EMAIL);
-    assert.equal((await call("POST", "login", { username: TEST_ENV.ADMIN_EMAIL, password: TEST_ENV.ADMIN_PASSWORD })).status, 401);
-    assert.ok(await login(TEST_ENV.ADMIN_EMAIL, "BrandNew123"));
+    assert.equal(r.status, 200); assert.equal(r.data.username, "r@test.local");
+    assert.equal((await call("POST", "login", { username: "r@test.local", password: "OwnPasseditor9" })).status, 401);
+    assert.ok(await login("r@test.local", "BrandNew123"));
     const again = await call("POST", "reset", { token, next: "Another1234" });
     assert.equal(again.status, 400);
     assert.match(again.data.error, /אינו תקף/);
@@ -547,5 +549,34 @@ describe("v1.11: שכחתי סיסמה – איפוס במייל", () => {
     assert.ok(log.entries.some((e) => e.action === "password.reset"));
     const users = (await call("GET", "users", null, t)).data.users;
     assert.ok(users.every((u) => !("pwAt" in u) && !("resetSentAt" in u) && !("hash" in u)));
+  });
+});
+
+describe("v1.11.2: כניסת חירום עם פרטי המנהל מ-Netlify", () => {
+  test("אחרי ששינו ב-Netlify מייל וסיסמה – הכניסה עובדת ויוצרת מנהל חדש", async () => {
+    await adminToken(); // users already exist in the store
+    const e = TEST_ENV.ADMIN_EMAIL, p = TEST_ENV.ADMIN_PASSWORD;
+    TEST_ENV.ADMIN_EMAIL = "new-admin@test.local"; TEST_ENV.ADMIN_PASSWORD = "NewEnvPass123";
+    try {
+      const r = await call("POST", "login", { username: "New-Admin@test.local", password: "NewEnvPass123" });
+      assert.equal(r.status, 200); assert.equal(r.data.user.role, "admin"); assert.equal(r.data.user.mustChange, false);
+      const users = (await call("GET", "users", null, r.data.token)).data.users;
+      assert.ok(users.some((u) => u.username === e), "old admin kept");
+      assert.equal((await call("POST", "login", { username: "new-admin@test.local", password: "wrong-pass-1" })).status, 401);
+    } finally { TEST_ENV.ADMIN_EMAIL = e; TEST_ENV.ADMIN_PASSWORD = p; }
+  });
+  test("סיסמה חדשה ב-Netlify למנהל קיים מחליפה את סיסמתו ומנתקת חיבורים ישנים", async () => {
+    const old = await adminToken();
+    const p = TEST_ENV.ADMIN_PASSWORD; TEST_ENV.ADMIN_PASSWORD = "ChangedEnv123";
+    try {
+      await new Promise((r) => setTimeout(r, 5));
+      assert.ok(await login(TEST_ENV.ADMIN_EMAIL, "ChangedEnv123"));
+      assert.equal((await call("GET", "me", null, old)).status, 401);
+    } finally { TEST_ENV.ADMIN_PASSWORD = p; }
+  });
+  test("משתמש אחר לא יכול להיכנס עם סיסמת ה-Netlify", async () => {
+    const admin = await adminToken();
+    await makeUser(admin, "v@test.local", "viewer");
+    assert.equal((await call("POST", "login", { username: "v@test.local", password: TEST_ENV.ADMIN_PASSWORD })).status, 401);
   });
 });
